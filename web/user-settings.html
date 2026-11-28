@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>用户设置 · Context Source Graph</title><link rel="icon" href="data:,">
+  <title>用户设置 · {{brand}}</title><link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/base.css"><script src="assets/app.js"></script><script src="assets/select.js"></script>
 </head>
 <body data-page="user-settings" class="min-h-screen bg-paper font-sans text-ink">
@@ -11,8 +11,8 @@
   <section class="pb-10 pt-10 sm:pt-12"><h1 class="type-page" data-en="User settings">用户设置</h1><p class="type-deck lede mt-4" data-en="Manage API and code service credentials">设置 API 访问凭证及代码服务访问凭证</p></section>
   <section id="token-access" role="status" class="border-t rule py-8 text-[14px]"></section>
   <div id="token-content" class="hidden">
-    <section class="grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
-      <div><h2 class="type-section" data-en="API Tokens">API Tokens</h2><p class="mt-3 text-[14px] text-muted" data-en="Search and read private repositories, and trigger indexing">用于搜索和阅读非公开仓库，及触发索引操作</p><button id="new-token" class="mt-6 rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90 disabled:opacity-40" data-en="Create token">创建 Token</button></div>
+    <section id="api-tokens" class="scroll-mt-14 grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
+      <div><h2 class="type-section" data-en="API Tokens">API Tokens</h2><p class="mt-3 text-[14px] text-muted" data-en="Act as you on this site from the CLI, MCP or scripts, with your permissions">以你的身份从命令行、MCP 或脚本访问本站，权限与你的账号相同</p><button id="new-token" class="mt-6 rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90 disabled:opacity-40" data-en="Create token">创建 Token</button></div>
       <div class="min-w-0">
         <p id="token-error" role="alert" class="mb-3 break-words text-[14px] text-danger empty:hidden"></p>
         <div class="field p-1.5 sm:p-2"><ul id="token-rows" class="divide-y divide-ink/[0.06]"></ul></div>
@@ -25,8 +25,16 @@
     </section>
 
 
+    <section id="tag-management" class="scroll-mt-14 grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
+      <div><h2 class="type-section" data-en="Tags">标签</h2><p class="mt-3 text-[14px] text-muted" data-en="Tags on the repositories you can see. Tags are unique across the site. A rename changes every repository with the tag, so it needs you to manage all of them (site administrators can rename any tag); token scopes that use the tag follow.">你能看到的仓库上的标签，全站唯一。重命名会修改所有带该标签的仓库，需要你管理全部这些仓库（站点管理员可改任意标签）；用到该标签的 Token 范围会随之更新。</p></div>
+      <div class="min-w-0">
+        <p id="tag-error" role="alert" class="mb-3 break-words text-[14px] text-danger empty:hidden"></p>
+        <div class="field p-1.5 sm:p-2"><ul id="tag-rows" class="divide-y divide-ink/[0.06]"></ul></div>
+      </div>
+    </section>
+
     <section id="code-source-tokens" data-code-credentials="personal" class="grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
-      <div><h2 class="type-section" data-en="Code source tokens">代码源令牌</h2><p class="mt-3 text-[14px] text-muted" data-en="Your tokens for fetching repositories you register. When one is missing, expired or rejected, the global token set by an administrator is used.">用于拉取你登记的仓库。未配置、过期或认证失败时，改用管理员配置的全局令牌。</p></div>
+      <div><h2 class="type-section" data-en="Code source access">代码源访问</h2><p class="mt-3 text-[14px] text-muted" data-en="Personal access tokens used to fetch the repositories you register. When yours is missing or rejected, the site's is used.">用于拉取你登记的仓库的个人访问令牌。你的令牌不可用时改用站点的。</p></div>
       <div class="credential-forms min-w-0 space-y-5"></div>
     </section>
   </div>
@@ -37,6 +45,7 @@
     <label class="block text-[13px]"><span data-en="Name">名称</span><input id="token-name" required maxlength="128" autocomplete="off" aria-describedby="token-name-error" class="mt-2 block w-full rounded-control bg-ink/[0.04] px-3 py-2 text-[14px] outline-none ring-1 ring-transparent focus:ring-ink/20 aria-[invalid=true]:ring-danger/60"></label>
     <p id="token-name-error" class="mt-2 flex items-center gap-1.5 text-[12.5px] text-danger empty:hidden"></p>
     <label class="mt-5 block text-[13px]"><span data-en="Expires in">有效期</span><select id="token-expiry" class="mt-2 block w-full rounded-control bg-sand px-3 py-2 text-[14px]"><option value="30" data-en="30 days">30 天</option><option value="90" selected data-en="90 days">90 天</option><option value="365" data-en="1 year">1 年</option><option value="0" data-en="No expiration">永不过期</option></select></label>
+    <div class="mt-5 text-[13px]"><span data-en="Visibility">可见范围</span><div class="mt-2 flex items-center gap-3 rounded-control bg-sand px-3 py-2"><span id="token-create-scope" class="min-w-0 flex-1 truncate text-[14px]"></span><button id="token-create-scope-edit" type="button" class="shrink-0 rounded-control px-2 py-0.5 text-[13px] text-muted hover:bg-ink/[0.05] hover:text-ink" data-en="Adjust">调整</button></div></div>
     <p id="token-create-error" role="alert" class="mt-3 text-[13px] text-danger"></p>
     <div class="mt-6 flex justify-end gap-2"><button id="token-create-cancel" type="button" class="rounded-control px-3 py-2 text-[14px] hover:bg-sand" data-en="Cancel">取消</button><button id="token-create-submit" type="submit" class="rounded-control bg-ink px-3 py-2 text-[14px] text-paper disabled:opacity-40" data-en="Create">创建</button></div>
   </form>
@@ -50,7 +59,31 @@
   <h2 id="token-delete-title" class="font-display text-[22px] font-medium" data-en="Delete API Token?">删除 API Token？</h2><p id="token-delete-detail" class="mt-3 break-words text-[14px] text-muted"></p><p id="token-delete-error" role="alert" class="mt-3 text-[13px] text-danger"></p>
   <div class="mt-6 flex justify-end gap-2"><button id="token-delete-cancel" class="rounded-control px-3 py-2 text-[14px] hover:bg-sand" data-en="Cancel">取消</button><button id="token-delete-confirm" class="rounded-control bg-danger px-3 py-2 text-[14px] text-paper disabled:opacity-40" data-en="Delete token">确认删除</button></div>
 </dialog>
-<div id="site-footer"></div><script src="assets/api-tokens-page.js"></script>
+<dialog id="token-scope-dialog" class="m-0 h-[100dvh] max-h-none w-screen max-w-none overflow-hidden bg-paper p-0 text-ink backdrop:bg-ink/30" aria-labelledby="token-scope-title">
+  <div class="mx-auto box-border flex h-full max-w-page flex-col px-4 py-6 sm:px-8">
+    <div class="flex items-start gap-4"><div class="min-w-0 flex-1"><h2 id="token-scope-title" class="font-display text-[22px] font-medium" data-en="Token visibility">Token 可见范围</h2><p id="token-scope-name" class="mt-1 truncate text-[14px] text-muted"></p></div><button id="token-scope-close" type="button" class="rounded-control px-3 py-1.5 text-[14px] hover:bg-sand" data-en="Close">关闭</button></div>
+    <div class="mt-6 grid gap-5 border-b rule pb-6 lg:grid-cols-[minmax(0,8fr)_minmax(0,4fr)]">
+      <div><p class="text-[13px]" data-en="Tags">标签</p>
+        <div class="mt-2 flex flex-wrap gap-4 text-[14px]"><label class="flex items-center gap-2"><input type="radio" name="token-scope-mode" value="all" class="accent-current"><span data-en="All tags (every repository)">全部标签（全部仓库）</span></label><label class="flex items-center gap-2"><input type="radio" name="token-scope-mode" value="some" class="accent-current"><span data-en="Only these tags">仅以下标签</span></label></div>
+        <div id="token-scope-tags" class="mt-3 flex max-h-40 flex-wrap gap-1.5 overflow-y-auto"></div></div>
+      <div><p class="text-[13px]" data-en="Public repositories">公开仓库</p><label class="mt-2 flex items-center gap-2 text-[14px]"><input id="token-scope-public" type="checkbox" class="accent-current"><span data-en="Include public repositories">包含公开仓库</span></label><p class="mt-2 text-[12.5px] text-muted" data-en="Off: only repositories that are not public">关闭后只保留不公开的仓库</p></div>
+    </div>
+    <div class="mt-5 flex items-center gap-3"><p id="token-scope-count" class="type-fig text-[14px]"></p><input id="token-scope-filter" type="search" class="ml-auto w-56 max-w-full rounded-control bg-sand px-3 py-1.5 text-[13.5px]"></div>
+    <ul id="token-scope-repos" class="mt-3 min-h-0 flex-1 overflow-y-auto divide-y divide-ink/[0.06] text-[14px]"></ul>
+    <p id="token-scope-error" role="alert" class="mt-3 text-[13px] text-danger empty:hidden"></p>
+    <div class="mt-4 flex justify-end gap-2 border-t rule pt-4"><button id="token-scope-cancel" type="button" class="rounded-control px-3 py-2 text-[14px] hover:bg-sand" data-en="Cancel">取消</button><button id="token-scope-save" type="button" class="rounded-control bg-ink px-3 py-2 text-[14px] text-paper disabled:opacity-40" data-en="Save">保存</button></div>
+  </div>
+</dialog>
+<dialog id="tag-rename-dialog" class="lift w-[min(92vw,480px)] rounded-float bg-card p-6 text-ink backdrop:bg-ink/30" aria-labelledby="tag-rename-title">
+  <h2 id="tag-rename-title" class="font-display text-[22px] font-medium" data-en="Rename tag">重命名标签</h2>
+  <form id="tag-rename-form" class="mt-5" novalidate>
+    <label class="block text-[13px]"><span data-en="New name">新名称</span><input id="tag-rename-to" required maxlength="32" autocomplete="off" class="mt-2 block w-full rounded-control bg-sand px-3 py-2 text-[14px]"></label>
+    <p id="tag-rename-detail" class="mt-3 text-[13px] text-muted"></p>
+    <p id="tag-rename-error" role="alert" class="mt-3 text-[13px] text-danger empty:hidden"></p>
+    <div class="mt-6 flex justify-end gap-2"><button id="tag-rename-cancel" type="button" class="rounded-control px-3 py-2 text-[14px] hover:bg-sand" data-en="Cancel">取消</button><button id="tag-rename-submit" type="submit" class="rounded-control bg-ink px-3 py-2 text-[14px] text-paper disabled:opacity-40" data-en="Rename">重命名</button></div>
+  </form>
+</dialog>
+<div id="site-footer"></div><script src="assets/token-scope.js"></script><script src="assets/api-tokens-page.js"></script>
 <script src="assets/code-credentials.js"></script>
 </body>
 </html>

@@ -65,8 +65,8 @@ func (h *Handler) searchPeople(w http.ResponseWriter, r *http.Request) {
 		fail(w, 405, "METHOD_NOT_ALLOWED")
 		return
 	}
-	if _, present := r.Header["Authorization"]; present {
-		fail(w, 403, "ACCESS_DENIED")
+	if a := r.Header.Get("Authorization"); a != "" && !strings.HasPrefix(a, "Bearer sgk_") {
+		fail(w, 403, "ACCESS_DENIED") // personal API tokens act as their owner
 		return
 	}
 	_, user, e := h.session(r)

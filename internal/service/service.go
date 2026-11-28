@@ -7,6 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
 	"github.com/context4ai/sourcegraph/internal/codecredentials"
 	"github.com/context4ai/sourcegraph/internal/codesources"
 	"github.com/context4ai/sourcegraph/internal/contract"
@@ -16,16 +24,10 @@ import (
 	"github.com/context4ai/sourcegraph/internal/indexer"
 	"github.com/context4ai/sourcegraph/internal/querylog"
 	"github.com/context4ai/sourcegraph/internal/sqlstore"
+	"github.com/context4ai/sourcegraph/internal/unindexed"
 	"github.com/context4ai/sourcegraph/internal/wasmplugin"
 	"github.com/context4ai/sourcegraph/internal/zoektclient"
 	"go.mongodb.org/mongo-driver/mongo"
-	"os"
-	"path/filepath"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"syscall"
-	"time"
 )
 
 type Store interface {
@@ -33,24 +35,39 @@ type Store interface {
 	NextGeneration(context.Context) (uint32, error)
 }
 type Service struct {
+	// ManagerNames turns user IDs into display names ("Name (email prefix)")
+	// for messages; nil names nobody.
+	ManagerNames      func(context.Context, []string) []string
 	gitTimeoutDefault func() int
+	githubProxy       func() []string
 	linkManifests     linkManifestCache
-	Plugins           *wasmplugin.Host
-	pluginSnapshots   sync.RWMutex
-	pluginCache       pluginCacheState
-	QueryLogs         *querylog.Log
-	Credentials       *codecredentials.Manager
+	// readerStats is the Git store whose reader pool Statistics reports;
+	// it is read without s.mu.
+	readerStats atomic.Pointer[gitstore.Store]
+	// raw bounds concurrent raw reads (context_read.go).
+	raw             chan struct{}
+	rawOnce         sync.Once
+	Plugins         *wasmplugin.Host
+	pluginSnapshots sync.RWMutex
+	pluginCache     pluginCacheState
+	QueryLogs       *querylog.Log
+	Credentials     *codecredentials.Manager
 	// AccessCheck replaces the remote probe of CheckAccess in tests.
-	AccessCheck         func(ctx context.Context, name, provider string) error
-	diskWake            chan struct{}
-	diskWakeOnce        sync.Once
-	storage             storageSlot
-	collection          collectionState
-	metrics             Metrics
-	preparation         sync.RWMutex
-	repositoryWorkMu    sync.Mutex
-	repositoryWork      map[string]bool
-	jobCancels          map[string]context.CancelFunc
+	AccessCheck      func(ctx context.Context, name, provider string) error
+	diskWake         chan struct{}
+	diskWakeOnce     sync.Once
+	storage          storageSlot
+	collection       collectionState
+	metrics          Metrics
+	preparation      sync.RWMutex
+	repositoryWorkMu sync.Mutex
+	repositoryWork   map[string]bool
+	jobCancels       map[string]context.CancelFunc
+	// Frozen: the site is read-only for a migration; credentials are not renewed.
+	Frozen bool
+	// MemoryLimitBytes is the memory an instance is sized for, shown on the
+	// status page (0: the container's cgroup limit when there is one).
+	MemoryLimitBytes    uint64
 	DB                  Store
 	Git                 *gitstore.Store
 	Engine              *zoektclient.Client
@@ -62,31 +79,100 @@ type Service struct {
 	gitReclaimRunning   atomic.Bool
 	boot                string
 	lock                *os.File
+	instance            string
+	localScratch        string
+	// unindexed admits unindexed searches; unindexedScan replaces the
+	// isolated scan in tests.
+	unindexed unindexedGate
+	// storageCapacity reads the configured storage allocation; storageSummary
+	// is the leader's latest cluster-wide storage summary.
+	storageCapacity func() (uint64, bool)
+	storageSummary  atomic.Pointer[StorageSummary]
+	// Hybrid search: its gate, cache and in-flight change computations.
+	hybridOnce, hybridOnce2, hybridOnce3 sync.Once
+	hybridSlots                          chan struct{}
+	hybridLRU                            *hybridLRU
+	hybridCalls                          *hybridGroup
+	unindexedScan                        func(context.Context, unindexed.Request) (unindexed.Result, error)
+	// fixedStorage: the data root is fixed by deployment and shared; the
+	// storage-switching API and per-host storage identity are disabled.
+	fixedStorage  bool
+	authority     Authority
+	files         *metricsFiles
+	draining      atomic.Bool
+	clusterStatus func() any
+	workCancels   map[string][]context.CancelFunc
+	interrupted   map[string]bool
+}
+
+// Options select how the service shares its data root.
+type Options struct {
+	// Instance names this process on a data root shared by several Pods
+	// (normally the Pod name). Empty keeps the single-host behaviour: an
+	// exclusive instance.lock and startup cleanup of the whole root's scratch.
+	Instance string
+	// LocalScratch is a local-disk directory for scratch that never needs to
+	// be shared (ref catalog downloads). Defaults under the data root.
+	LocalScratch string
 }
 
 func New(db Store, root, helper, token string) (*Service, error) {
+	return NewWithOptions(db, root, helper, token, Options{})
+}
 
+// NewWithOptions on a shared root never takes the root lock and only removes
+// this instance's own scratch: other Pods' stages may be live.
+func NewWithOptions(db Store, root, helper, token string, o Options) (*Service, error) {
 	g, e := gitstore.New(root)
 	if e != nil {
 		return nil, e
 	}
-	c, e := zoektclient.New("http://127.0.0.1:6070")
-	if e != nil {
+	var c *zoektclient.Client
+	if o.Instance != "" {
+		// Shared root: search in-process, opening generations by manifest path.
+		c = zoektclient.NewLocal(root)
+	} else if c, e = zoektclient.New("http://127.0.0.1:6070"); e != nil {
 		return nil, e
 	}
-	fd, e := syscall.Open(filepath.Join(root, "instance.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if e != nil {
-		c.Close()
-		return nil, e
+	var f *os.File
+	boot := ownerID(o.Instance)
+	stageRoot := root
+	localScratch := filepath.Join(root, "refcache")
+	if o.Instance == "" {
+		fd, e := syscall.Open(filepath.Join(root, "instance.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
+		if e != nil {
+			c.Close()
+			return nil, e
+		}
+		f = os.NewFile(uintptr(fd), "instance.lock")
+		if e = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+			f.Close()
+			c.Close()
+			return nil, errors.New("data directory already has a preparation owner")
+		}
+	} else {
+		if !validInstanceName(o.Instance) {
+			c.Close()
+			return nil, errors.New("invalid instance name")
+		}
+		// Scratch is per process start: a Pod restarted in place gets a new
+		// directory, and the leader removes the old one when its member expires.
+		stageRoot = filepath.Join(root, "instances", scratchDir(boot))
+		_ = os.RemoveAll(filepath.Join(root, "instances", o.Instance)) // per-Pod layout of earlier builds
+		localScratch = filepath.Join(os.TempDir(), "sourcegraph-"+o.Instance)
+		if o.LocalScratch != "" {
+			localScratch = o.LocalScratch
+		}
 	}
-	f := os.NewFile(uintptr(fd), "instance.lock")
-	if e = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
-		f.Close()
+	closeAll := func() {
+		if f != nil {
+			f.Close()
+		}
 		c.Close()
-		return nil, errors.New("data directory already has a preparation owner")
 	}
-	// The exclusive root lock guarantees no live builder owns these stages.
-	stages, err := filepath.Glob(filepath.Join(root, ".index-stage-*"))
+	// Index stages and ref downloads of a stopped process are scratch. On a
+	// shared root only this instance's directories are cleared.
+	stages, err := filepath.Glob(filepath.Join(stageRoot, ".index-stage-*"))
 	if err == nil {
 		for _, stage := range stages {
 			if err = os.RemoveAll(stage); err != nil {
@@ -94,13 +180,14 @@ func New(db Store, root, helper, token string) (*Service, error) {
 			}
 		}
 	}
-	// Ref discovery downloads are scratch data; leftovers of a stopped process go.
 	if err == nil {
-		err = os.RemoveAll(refsRoot(root))
+		err = os.RemoveAll(filepath.Join(localScratch, "tmp"))
+	}
+	if err == nil && stageRoot != root {
+		err = os.MkdirAll(stageRoot, 0755)
 	}
 	if err != nil {
-		f.Close()
-		c.Close()
+		closeAll()
 		return nil, err
 	}
 	var credentialStore codecredentials.Store = &codecredentials.FileStore{Path: filepath.Join(root, "code-credentials.json")}
@@ -112,8 +199,7 @@ func New(db Store, root, helper, token string) (*Service, error) {
 	}
 	credentials, err := codecredentials.New(root, credentialStore)
 	if err != nil {
-		f.Close()
-		c.Close()
+		closeAll()
 		return nil, err
 	}
 	var logStore querylog.Store = &querylog.FileStore{Path: filepath.Join(root, "query-errors.json")}
@@ -125,14 +211,37 @@ func New(db Store, root, helper, token string) (*Service, error) {
 	}
 	pluginConfig, err := wasmplugin.FromEnv()
 	if err != nil {
-		f.Close()
-		c.Close()
+		closeAll()
 		return nil, err
 	}
-	return &Service{Plugins: wasmplugin.New(pluginConfig), QueryLogs: querylog.New(logStore), Credentials: credentials, metrics: Metrics{queue: make(chan observation, 4096)}, DB: db, Git: g, Engine: c, Builder: indexer.Builder{Root: root, MinFree: 10 << 30}, Root: root, Helper: helper, Token: token, MinFree: 10 << 30, boot: control.NewID(), lock: f}, nil
+	// The reader pool starts last: no error path above leaves it running.
+	g = withReaderPool(g)
+	svc := &Service{Plugins: wasmplugin.New(pluginConfig), QueryLogs: querylog.New(logStore), Credentials: credentials, metrics: Metrics{queue: make(chan observation, 4096)}, DB: db, Git: g, Engine: c, Builder: indexer.Builder{Root: root, StageRoot: stageRoot, MinFree: 10 << 30}, Root: root, Helper: helper, Token: token, MinFree: 10 << 30, boot: boot, lock: f, instance: o.Instance, localScratch: localScratch, fixedStorage: o.Instance != ""}
+	svc.readerStats.Store(g)
+	return svc, nil
 }
+
+// validInstanceName accepts Pod names: they become one path element.
+func validInstanceName(name string) bool {
+	if name == "" || len(name) > 128 || name == "." || name == ".." {
+		return false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// Instance is the shared-root instance name; empty on a single host.
+func (s *Service) Instance() string { return s.instance }
+
 func (s *Service) Close() {
 	s.refState.close()
+	if s.Git != nil {
+		s.Git.CloseReaders()
+	}
 	if s.Plugins != nil {
 		s.Plugins.Close()
 	}
@@ -143,7 +252,9 @@ func (s *Service) Close() {
 		s.storage.lock.Close()
 	}
 	s.Engine.Close()
-	s.lock.Close()
+	if s.lock != nil {
+		s.lock.Close()
+	}
 }
 func digest(v any) string {
 	b, _ := json.Marshal(v)
@@ -177,6 +288,21 @@ func (s *Service) RegisterWithProvider(ctx context.Context, name string, p contr
 }
 
 func (s *Service) RegisterWithGitTimeout(ctx context.Context, name string, p control.Policy, interval int, mode string, groups []control.PathGroup, publicRead *bool, provider string, timeout int, key string) (control.Repository, error) {
+	return s.RegisterWithExtras(ctx, name, p, interval, mode, groups, publicRead, provider, timeout, RegisterExtras{}, key)
+}
+
+// RegisterExtras are registration choices beyond the policy and index layout.
+type RegisterExtras struct {
+	Tags          []string
+	ManualUpdates bool
+}
+
+func (s *Service) RegisterWithExtras(ctx context.Context, name string, p control.Policy, interval int, mode string, groups []control.PathGroup, publicRead *bool, provider string, timeout int, extras RegisterExtras, key string) (control.Repository, error) {
+	tags, tagErr := control.NormalizeTags(extras.Tags)
+	if tagErr != nil {
+		return control.Repository{}, tagErr
+	}
+	tags = s.canonicalTags(ctx, tags, name)
 	if err := control.ValidateGitTimeout(timeout); err != nil {
 		return control.Repository{}, err
 	}
@@ -213,6 +339,9 @@ func (s *Service) RegisterWithGitTimeout(ctx context.Context, name string, p con
 	if timeout != 0 {
 		registrationDigest = digest([]any{registrationDigest, timeout})
 	}
+	if len(tags) > 0 || extras.ManualUpdates {
+		registrationDigest = digest([]any{registrationDigest, tags, extras.ManualUpdates})
+	}
 	if e := gitstore.ValidateRepo(name); e != nil {
 		return control.Repository{}, e
 	}
@@ -242,7 +371,8 @@ func (s *Service) RegisterWithGitTimeout(ctx context.Context, name string, p con
 			return control.Repository{}, e
 		}
 	}
-	r := control.Repository{GitTimeoutMinutes: timeout, CodeProvider: provider, CodeHost: source.Host, CreatorID: identity.UserID(ctx), PublicRead: publicRead, IndexMode: mode, PathGroups: groups, ID: control.ID(name), Name: name, Revision: 1, PolicyRevision: 1, Enabled: true, Policy: p, SyncIntervalMinutes: interval, Updated: time.Now().UTC(), Heads: map[string]string{}, Versions: []control.Version{}}
+	// Without an explicit choice a repository is public (PublicRead nil).
+	r := control.Repository{GitTimeoutMinutes: timeout, CodeProvider: provider, CodeHost: source.Host, CreatorID: identity.UserID(ctx), PublicRead: publicRead, IndexMode: mode, PathGroups: groups, ID: control.ID(name), Name: name, Revision: 1, PolicyRevision: 1, Enabled: true, Policy: p, SyncIntervalMinutes: interval, ManualUpdates: extras.ManualUpdates, Tags: tags, Updated: time.Now().UTC(), Heads: map[string]string{}, Versions: []control.Version{}}
 	for _, group := range r.WorkGroups() {
 		groupKey := k
 		if group != "" {
@@ -265,26 +395,30 @@ func (s *Service) Queue(ctx context.Context, name, kind, commit, key string) (co
 }
 
 type Summary struct {
-	CodeProvider             string              `json:"code_provider"`
-	NextSyncAt               *time.Time          `json:"next_sync_at,omitempty"`
-	DiskUsage                *control.DiskUsage  `json:"disk_usage,omitempty"`
-	PublicRead               bool                `json:"public_read"`
-	DefaultBranch            string              `json:"default_branch,omitempty"`
-	IndexMode                string              `json:"index_mode"`
-	PathGroups               []control.PathGroup `json:"path_groups,omitempty"`
-	LastIndexedAt            time.Time           `json:"last_indexed_at,omitempty,omitzero"`
-	LastIndexDurationSeconds float64             `json:"last_index_duration_seconds,omitempty"`
-	SyncIntervalMinutes      int                 `json:"sync_interval_minutes"`
-	StorageMissing           bool                `json:"storage_missing"`
-	ID                       string              `json:"repo_id"`
-	Name                     string              `json:"name"`
-	Enabled                  bool                `json:"enabled"`
-	Deleted                  bool                `json:"deleted"`
-	Policy                   control.Policy      `json:"policy"`
-	Heads                    map[string]string   `json:"heads"`
-	VersionCount             int                 `json:"version_count"`
-	IndexedCount             int                 `json:"published_index_count"`
-	ObservedAt               time.Time           `json:"observed_at"`
+	CodeProvider string `json:"code_provider"`
+	// ManualUpdates: updated only on request (no schedule).
+	ManualUpdates            bool                  `json:"manual_updates,omitempty"`
+	Tags                     []string              `json:"tags,omitempty"`
+	UpdatesPaused            *control.UpdatesPause `json:"updates_paused,omitempty"`
+	NextSyncAt               *time.Time            `json:"next_sync_at,omitempty"`
+	DiskUsage                *control.DiskUsage    `json:"disk_usage,omitempty"`
+	PublicRead               bool                  `json:"public_read"`
+	DefaultBranch            string                `json:"default_branch,omitempty"`
+	IndexMode                string                `json:"index_mode"`
+	PathGroups               []control.PathGroup   `json:"path_groups,omitempty"`
+	LastIndexedAt            time.Time             `json:"last_indexed_at,omitempty,omitzero"`
+	LastIndexDurationSeconds float64               `json:"last_index_duration_seconds,omitempty"`
+	SyncIntervalMinutes      int                   `json:"sync_interval_minutes"`
+	StorageMissing           bool                  `json:"storage_missing"`
+	ID                       string                `json:"repo_id"`
+	Name                     string                `json:"name"`
+	Enabled                  bool                  `json:"enabled"`
+	Deleted                  bool                  `json:"deleted"`
+	Policy                   control.Policy        `json:"policy"`
+	Heads                    map[string]string     `json:"heads"`
+	VersionCount             int                   `json:"version_count"`
+	IndexedCount             int                   `json:"published_index_count"`
+	ObservedAt               time.Time             `json:"observed_at"`
 	// ManagerIDs feeds the signed-in catalog view; people are resolved there.
 	ManagerIDs []string `json:"-"`
 }
@@ -303,7 +437,7 @@ func (s *Service) Catalog(ctx context.Context, after string) ([]Summary, error) 
 				n++
 			}
 		}
-		out = append(out, Summary{CodeProvider: r.CodeProvider, NextSyncAt: s.nextSyncTime(r), DiskUsage: r.DiskUsage, PublicRead: r.AllowsAnonymous(), DefaultBranch: r.DefaultBranch, IndexMode: r.EffectiveIndexMode(), PathGroups: r.PathGroups, LastIndexedAt: r.LastIndexedAt, LastIndexDurationSeconds: r.LastIndexDurationSeconds, SyncIntervalMinutes: r.SyncInterval(), StorageMissing: r.StorageMissing, ID: r.ID, Name: r.Name, Enabled: r.Enabled, Deleted: r.Deleted, Policy: r.Policy, Heads: r.Heads, VersionCount: len(r.Versions), IndexedCount: n, ObservedAt: r.ObservedAt, ManagerIDs: r.EffectiveManagers()})
+		out = append(out, Summary{CodeProvider: r.CodeProvider, ManualUpdates: r.ManualUpdates, Tags: r.Tags, UpdatesPaused: r.UpdatesPaused, NextSyncAt: s.nextSyncTime(r), DiskUsage: r.DiskUsage, PublicRead: r.AllowsAnonymous(), DefaultBranch: r.DefaultBranch, IndexMode: r.EffectiveIndexMode(), PathGroups: r.PathGroups, LastIndexedAt: r.LastIndexedAt, LastIndexDurationSeconds: r.LastIndexDurationSeconds, SyncIntervalMinutes: r.SyncInterval(), StorageMissing: r.StorageMissing, ID: r.ID, Name: r.Name, Enabled: r.Enabled, Deleted: r.Deleted, Policy: r.Policy, Heads: r.Heads, VersionCount: len(r.Versions), IndexedCount: n, ObservedAt: r.ObservedAt, ManagerIDs: r.EffectiveManagers()})
 	}
 	return out, nil
 }
@@ -314,11 +448,130 @@ func (s *Service) Repo(ctx context.Context, name string) (control.Repository, er
 	}
 	r, e := s.DB.Get(ctx, name)
 	if e == nil && !visible(ctx, r) {
-		// Same response as an unregistered name, so private names do not leak.
-		return control.Repository{}, contract.Fail("REPOSITORY_NOT_FOUND", "Repository is not registered.", 404)
+		return control.Repository{}, s.hidden(ctx, r)
 	}
 	return projectRepository(s.markStorage(r)), e
 }
+
+// noteReadyHeads refreshes v.ReadyHeads for the branches v monitors; run it
+// whenever v's heads, indexes, versions or policy change.
+func noteReadyHeads(v *control.Repository) {
+	monitored := map[string]bool{}
+	for _, b := range monitoredBranches(*v) {
+		monitored[b] = true
+	}
+	v.NoteReadyHeads(time.Now().UTC(), monitored)
+}
+
+// notReadyHere reports refusals that another, fully indexed commit can avoid:
+// the commit's index or content is not built, or not loaded in this instance yet.
+func notReadyHere(err error) bool {
+	var ce *contract.Error
+	if !errors.As(err, &ce) {
+		return false
+	}
+	switch ce.Code {
+	case "INDEX_NOT_READY", "SCOPE_NOT_READY", "CONTENT_NOT_READY":
+		return true
+	}
+	return false
+}
+
+// readyFallbacks lists, newest first, the ready heads of the branch v was
+// resolved from that can stand in for v, each marked Served. A request for an
+// exact commit (v.Branch empty) has none.
+func readyFallbacks(r control.Repository, v control.Version) []control.Version {
+	if v.Branch == "" {
+		return nil
+	}
+	out := []control.Version{}
+	for _, sha := range r.ReadyHeads[v.Branch].Candidates(time.Now().UTC()) {
+		rv, ok := r.Version(sha)
+		if sha == v.Commit || !ok || rv.Generation == 0 {
+			continue
+		}
+		rv.Branch = v.Branch
+		rv.Served = &contract.ServedHead{Branch: v.Branch, Latest: v.Commit, Served: sha, Note: "Branch " + v.Branch + " is at " + v.Commit + ", which cannot be answered here yet (still indexing or loading); answered from its newest indexed head " + sha + "."}
+		out = append(out, rv)
+	}
+	return out
+}
+
+// withReadyFallback runs at v, the commit the request resolved to. When that
+// fails only because v is not ready in this instance and the request named a
+// branch, it runs again at the branch's ready heads. The newest head always
+// answers when it can. If no ready head can answer either (for example a file
+// added by the newest head), the newest head's own refusal is returned, so
+// callers learn to wait rather than that the content does not exist.
+func withReadyFallback(r control.Repository, v control.Version, run func(control.Version) error) error {
+	return withReadyFallbackIf(r, v, notReadyHere, run)
+}
+
+func withReadyFallbackIf(r control.Repository, v control.Version, retry func(error) bool, run func(control.Version) error) error {
+	err := run(v)
+	if err == nil || !retry(err) {
+		return err
+	}
+	for _, fallback := range readyFallbacks(r, v) {
+		e := run(fallback)
+		if e == nil {
+			return nil
+		}
+		if !notReadyHere(e) {
+			break
+		}
+	}
+	return err
+}
+
+// readyFor returns v, or for a branch request whose newest head is not ready
+// for these paths, the newest ready head that is. Requests that report per-path
+// failures (read-many, plugin discovery) use it to switch as a whole.
+func readyFor(base control.Repository, v control.Version, check func(control.Version) error) control.Version {
+	if v.Branch == "" || !notReadyHere(check(v)) {
+		return v
+	}
+	for _, fallback := range readyFallbacks(base, v) {
+		if check(fallback) == nil {
+			return fallback
+		}
+	}
+	return v
+}
+
+// unreadyGroup reports whether a path group has no complete, visible index at
+// commit; its link paths (which may extend registered paths) are then unknown.
+func unreadyGroup(r control.Repository, commit string) bool {
+	if r.EffectiveIndexMode() != control.IndexModeMonorepo {
+		return false
+	}
+	for _, g := range r.PathGroups {
+		v, ok := r.ScopedVersion(g.Name, commit)
+		if !ok || v.Generation == 0 || v.LinkUnavailable {
+			return true
+		}
+	}
+	return false
+}
+
+// contentReady checks that commit can serve these paths here: each path's
+// group is indexed with a visible manifest. A path outside the registered
+// paths counts as not ready while some group's link paths are still unknown.
+func (s *Service) contentReady(r control.Repository, commit string, paths []string) error {
+	for _, p := range paths {
+		scope, err := readScope(r, commit, p)
+		switch {
+		case err != nil && notReadyHere(err):
+			return err
+		case err != nil && errorCode(err) == "PATH_NOT_REGISTERED" && unreadyGroup(r, commit):
+			return contract.Fail("CONTENT_NOT_READY", "Path may be a link of a path group not indexed at this commit yet.", 409)
+		case err == nil && scope.version.LinkUnavailable:
+			return contract.Fail("INDEX_NOT_READY", "Snapshot link manifest is unavailable.", 409)
+		}
+	}
+	return nil
+}
+
 func eligible(r control.Repository, revision string) (control.Version, error) {
 	if r.StorageMissing {
 		return control.Version{}, contract.Fail("REPOSITORY_STORAGE_MISSING", "Storage directory changed; synchronize the repository and rebuild its index. Synchronize and rebuild local files and indexes.", 409)
@@ -338,6 +591,10 @@ func eligible(r control.Repository, revision string) (control.Version, error) {
 			if branch == "master" || branch == "main" {
 				candidates = append(candidates, branch)
 			}
+		}
+		// A single monitored branch is the default, as for index selection.
+		if len(candidates) == 0 && len(r.Policy.Branches) == 1 {
+			candidates = r.Policy.Branches
 		}
 		if len(candidates) != 1 {
 			return control.Version{}, contract.Fail("DEFAULT_BRANCH_UNDETERMINED", "Specify revision; cannot uniquely identify master/main among configured branches: "+strings.Join(r.Policy.Branches, ", ")+". Inspect availability for observed heads.", 409)
@@ -363,6 +620,8 @@ func eligible(r control.Repository, revision string) (control.Version, error) {
 		if !ok {
 			return v, contract.Fail("REVISION_NOT_ELIGIBLE", "The observed branch head is outside the current retention window; inspect availability without substituting another commit.", 404)
 		}
+		// Named a branch: operations may fall back to its ready head.
+		v.Branch = branch
 		return v, nil
 	}
 	if prepareSHA.MatchString(revision) {
@@ -392,4 +651,16 @@ func isHexRevision(revision string) bool {
 		}
 	}
 	return true
+}
+
+// scratchDir is the scratch directory name of a process start (owner ID).
+func scratchDir(owner string) string { return strings.ReplaceAll(owner, "/", "_") }
+
+// ownerID names this process in job leases and coordination records: the Pod
+// name plus a per-start suffix on a shared root.
+func ownerID(instance string) string {
+	if instance == "" {
+		return control.NewID()
+	}
+	return instance + "/" + control.NewID()[:12]
 }

@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/secretstore"
 	"os"
+
+	"github.com/context4ai/sourcegraph/internal/secretstore"
 )
 
 type CommunitySecrets interface {

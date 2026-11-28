@@ -15,11 +15,26 @@ var prepareSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // PrepareRevision records durable intent only. Git and index I/O run in the worker.
 func (s *Service) PrepareRevision(ctx context.Context, name, revision, group, key string) (control.Job, error) {
+	return s.prepareRequest(ctx, name, revision, group, key, false)
+}
+
+// PrepareContent is PrepareRevision without building the index: the commit
+// becomes readable (fetched; path-group contents downloaded). Like any
+// on-demand snapshot it is not pinned and leaves by retention.
+func (s *Service) PrepareContent(ctx context.Context, name, revision, group, key string) (control.Job, error) {
+	return s.prepareRequest(ctx, name, revision, group, key, true)
+}
+
+func (s *Service) prepareRequest(ctx context.Context, name, revision, group, key string, contentOnly bool) (control.Job, error) {
 	if identity.IsAnonymous(ctx) {
 		return control.Job{}, contract.Fail("ACCESS_DENIED", "Index preparation requires authorization.", 403)
 	}
 	revision = strings.TrimPrefix(revision, "refs/heads/")
-	k, err := requestKey(identity.Actor(ctx)+":prepare", key)
+	action := ":prepare"
+	if contentOnly {
+		action = ":prepare-content"
+	}
+	k, err := requestKey(identity.Actor(ctx)+action, key)
 	if err != nil {
 		return control.Job{}, err
 	}
@@ -36,7 +51,11 @@ func (s *Service) PrepareRevision(ctx context.Context, name, revision, group, ke
 			return e
 		}
 		var e error
-		job, e = r.QueueRequested("prepare", revision, group, k, digest([]string{revision, group}), identity.Actor(ctx), time.Now().UTC())
+		if contentOnly {
+			job, e = r.QueueContentRequested(revision, group, k, digest([]string{revision, group, "content"}), identity.Actor(ctx), time.Now().UTC())
+		} else {
+			job, e = r.QueueRequested("prepare", revision, group, k, digest([]string{revision, group}), identity.Actor(ctx), time.Now().UTC())
+		}
 		return e
 	})
 	return job, err
@@ -106,7 +125,7 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 			return err
 		}
 		for _, group := range groups {
-			git, _, err := s.groupGit(r, group)
+			git, _, err := s.groupGit(ctx, r, group)
 			if err != nil {
 				return err
 			}
@@ -125,26 +144,23 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 			}
 			// Making room may revoke the oldest snapshot, so hold the query lock.
 			s.mu.Lock()
-			r, err = control.Mutate(ctx, s.DB, r.Name, func(v *control.Repository) error {
-				if _, err := v.Owned(j, time.Now().UTC()); err != nil {
+			r, err = s.mutateReleasing(ctx, r.Name, func(v *control.Repository) error {
+				if _, err := v.Owned(j, s.now()); err != nil {
 					return err
 				}
 				if v.StorageID != s.storageID() {
 					v.Scopes = nil
 					v.Versions = nil
 					v.Heads = nil
+					v.ReadyHeads = nil
 				}
 				state := v.Scope(group)
 				if _, ok := v.ScopedVersion(group, target); !ok {
-					trimmed, room := trimSnapshots(state.Versions, protectedCommits(*v), snapshotLimit-1)
+					trimmed, room := trimSnapshots(state.Versions, indexProtected(*v, s.now()), snapshotLimit-1)
 					if !room {
 						return contract.Fail("SNAPSHOT_LIMIT", "Protected snapshots (branch heads, pinned snapshots and active jobs) fill this path group; remove pins you no longer need.", 409)
 					}
-					if len(trimmed) < len(state.Versions) {
-						if err := s.invalidateRetention(*v, group); err != nil {
-							return err
-						}
-					}
+					// Versions over the cap are collected by the next daily Git rewrite.
 					state.Versions = trimmed
 					// An on-demand snapshot is ordinary: retention and eviction release it in order.
 					state.Versions = append(state.Versions, control.Version{Commit: target, Time: commit.CommitterTime, ObservedAt: time.Now().UTC()})
@@ -193,12 +209,15 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 		}
 	}
 	_, err := control.Mutate(ctx, s.DB, r.Name, func(v *control.Repository) error {
-		owned, e := v.Owned(j, time.Now().UTC())
+		owned, e := v.Owned(j, s.now())
 		if e != nil {
 			return e
 		}
 		owned.Commit = target
 		owned.Stage = "indexing"
+		if j.ContentOnly {
+			owned.Stage = "downloading"
+		}
 		return nil
 	})
 	if err != nil {
@@ -208,6 +227,27 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 		part := j
 		part.Group, part.Commit = group, target
 		v, _ := r.ScopedVersion(group, target)
+		if j.ContentOnly {
+			// Full mode: the fetched commit is all there is to download.
+			if r.EffectiveIndexMode() == control.IndexModeMonorepo && !versionContentReady(v) {
+				// The same preconditions as build.
+				current := s.markStorage(r)
+				if current.StorageMissing {
+					return contract.Fail("REPOSITORY_STORAGE_MISSING", "Synchronize the repository after changing storage.", 409)
+				}
+				if _, ok := current.ScopedVersion(group, target); !ok {
+					return contract.Fail("REVISION_NOT_ELIGIBLE", "Commit is outside the current path group policy.", 404)
+				}
+				git, paths, err := s.groupGitWithBudget(ctx, r, group, 0)
+				if err != nil {
+					return err
+				}
+				if err := s.hydrate(ctx, r, part, git, paths); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if v.Generation == 0 {
 			if err := s.build(ctx, r, part); err != nil {
 				return err

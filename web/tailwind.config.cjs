@@ -19,6 +19,8 @@ module.exports = {
         warn: okVar('warn'),
         hit: okVar('hit'),
       },
+      // Fills (bg-warn, dots, bars) use the standard amber; text-warn a darker shade of it.
+      textColor: { warn: okVar('warn-ink') },
       fontFamily: {
         display: ['ui-sans-serif', 'system-ui', '-apple-system', 'BlinkMacSystemFont', 'PingFang SC', 'Microsoft YaHei', 'sans-serif'],
         sans: ['Public Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'ui-sans-serif', 'system-ui', 'sans-serif'],

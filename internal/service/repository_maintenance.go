@@ -223,8 +223,16 @@ func (s *Service) repositoryArtifacts(ctx context.Context, repo string) ([]index
 		if !regexp.MustCompile(`^[0-9]+\.json$`).MatchString(entry.Name()) {
 			continue
 		}
+		// The directory is shared by every repository and instance: a manifest
+		// may be removed by collection after the listing (skip it: it holds
+		// nothing), or still being written by a build (skip it while young:
+		// the next measurement sees it). Only an old invalid manifest is an
+		// error.
 		path := filepath.Join(s.Root, "manifests", entry.Name())
 		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -232,11 +240,17 @@ func (s *Service) repositoryArtifacts(ctx context.Context, repo string) ([]index
 			return nil, errors.New("invalid generation manifest")
 		}
 		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		var artifact indexer.Artifact
 		if json.Unmarshal(data, &artifact) != nil || artifact.Target.Validate() != nil || entry.Name() != strconv.FormatUint(uint64(artifact.Target.RepositoryID), 10)+".json" {
+			if time.Since(info.ModTime()) < expiredAge {
+				continue
+			}
 			return nil, errors.New("invalid generation manifest")
 		}
 		if artifact.Target.Repo != repo {
@@ -254,6 +268,9 @@ func (s *Service) repositoryArtifacts(ctx context.Context, repo string) ([]index
 	return result, nil
 }
 func (s *Service) Maintenance(ctx context.Context, name, action, preview string, revision int64) (map[string]any, error) {
+	if !s.canWrite(control.ID(name)) {
+		return nil, contract.Fail("OWNER_UNAVAILABLE", "This instance no longer holds the repository; retry shortly.", 503)
+	}
 	// Plugin reads release the query mutex while retaining their snapshot lease.
 	if !s.pluginSnapshots.TryLock() {
 		return nil, contract.Fail("REPOSITORY_BUSY", "Reading enhancements are active; retry shortly.", 409)
@@ -315,6 +332,7 @@ func (s *Service) Maintenance(ctx context.Context, name, action, preview string,
 		}
 		r.SetScope(group, scope)
 	}
+	noteReadyHeads(&r)
 	for i := range r.Jobs {
 		j := &r.Jobs[i]
 		if j.State != "queued" && j.State != "running" {
@@ -357,6 +375,7 @@ func (s *Service) Maintenance(ctx context.Context, name, action, preview string,
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		s.retireGeneration(artifact.Target.RepositoryID)
 		for _, shard := range artifact.Shards {
 			if err = os.Remove(filepath.Join(s.Root, "index", shard)); err != nil && !os.IsNotExist(err) {
 				return nil, err
@@ -371,6 +390,7 @@ func (s *Service) Maintenance(ctx context.Context, name, action, preview string,
 		if err != nil {
 			return nil, err
 		}
+		s.Git.CloseRepositoryReaders(name)
 		if err = os.RemoveAll(filepath.Dir(path)); err != nil {
 			return nil, err
 		}

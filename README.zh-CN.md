@@ -22,6 +22,9 @@ Context Source Graph 是一个可自托管的代码搜索服务，基于 Go、Gi
 - **一套契约，四种入口。** 浏览器、HTTP、MCP 与 CLI 共享相同的操作：`repositories`、`availability`、`resolve`、`search`、`read`、`list`、`diff` 和 `prepare`；MCP 另有 `read_many`，一次调用读取多处。详见[接口](docs/interfaces.md)。
 - **为 Agent 而生。** 无状态的 Streamable HTTP MCP 端点可接入任意 MCP 客户端；匿名访问只读，且仅限公开仓库。
 - **轻量。** 单个进程即可管理 Git 镜像、Zoekt 子进程和后台索引。默认使用 SQLite，同时支持 PostgreSQL 与 MongoDB。
+- **无需等待索引也能搜索。** 还没有索引的提交同样可以搜索：用最近的索引加上之后变化的文件作答，或直接扫描它的文件，并在结果中标明（`Meta.Hybrid`、`Meta.Unindexed`）。
+- **免克隆更新知识。** 仅元数据的差异、原始文件读取（单个或批量）、递归目录列表，以及按提交和路径查询可读状态，让 [Context](https://github.com/context4ai/context) 等工具无需克隆即可更新知识，详见[远程读取](docs/interfaces.md#remote-reads)。
+- **标签、Token 范围与手动更新。** 用标签标记仓库，把个人 Token 限定到带某些标签或非公开的仓库，并可登记只在需要时更新的仓库。
 - **可扩展的读取。** 仓库可以自带 Wasm 插件（`<name>.sourcegraph.wasm`），定制 `read` 与 `read_many` 的文件呈现方式，详见[仓库插件](docs/ref/repository-plugins.md)。
 
 ## 性能
@@ -59,6 +62,16 @@ curl -s -X POST 'https://context4ai.org/sourcegraph/api/search?repo=context4ai/c
   -H 'content-type: application/json' \
   -d '{"Pattern":"TODO","FixedStrings":true}'
 ```
+
+也可以使用 CLI 和 Agent Skill：
+
+```sh
+npm i -g https://github.com/context4ai/sourcegraph/releases/latest/download/sourcegraph-cli.tgz
+sourcegraph search -r context4ai/sourcegraph -g '*.go' 'func main'
+npx skills add context4ai/sourcegraph --skill sourcegraph   # Claude Code、Codex、Cursor 等
+```
+
+在 Claude Code 中，这个仓库也是插件市场：`/plugin install sourcegraph --marketplace context4ai/sourcegraph`。
 
 站点的 **Connect** 页面始终展示最新的 HTTP 与客户端示例。MCP、HTTP、CLI 的细节见[接口文档](docs/interfaces.md)。
 

@@ -22,16 +22,56 @@ func (r *Repository) ClaimSource(owner, source string, now time.Time) (Job, bool
 			return Job{}, false
 		}
 	}
+	// At most one job of a repository is running. Work whose lease expired
+	// (from either source) goes back to the queue with a new fence before
+	// anything is claimed, so it can never complete or publish.
+	residual := ""
+	for i := range r.Jobs {
+		j := &r.Jobs[i]
+		if j.State != "running" {
+			continue
+		}
+		if residual == "" {
+			residual = j.Owner
+			if residual == "" {
+				residual = "unknown"
+			}
+		}
+		j.RecoveryReason = "LEASE_EXPIRED"
+		j.Fence++
+		j.Owner = ""
+		j.LeaseUntil = time.Time{}
+		j.Updated = now
+		if j.Attempt >= 3 {
+			j.State = "failed"
+			j.Stage = "recovery"
+			j.Error = "RECOVERY_EXHAUSTED"
+			continue
+		}
+		j.State = "queued"
+	}
+	if residual == "" && r.GitWriter != "" && r.GitWriter != owner {
+		residual = r.GitWriter // background Git maintenance that never confirmed its end
+	}
+	// A queued synchronization (a push-delayed one included) may move its
+	// group's heads: automatic index work of that group waits for it instead
+	// of building a head that is about to be superseded.
+	waiting := map[string]bool{}
+	for _, j := range r.Jobs {
+		if j.Kind == "sync" && j.State == "queued" {
+			waiting[j.Group] = true
+		}
+	}
 	for i := range r.Jobs {
 		j := &r.Jobs[i]
 		if source != "" && j.EffectiveSource() != source {
 			continue
 		}
-		if j.State != "queued" && !(j.State == "running" && !now.Before(j.LeaseUntil)) {
+		if j.State != "queued" || now.Before(j.NotBefore) {
 			continue
 		}
-		if j.State == "running" {
-			j.RecoveryReason = "LEASE_EXPIRED"
+		if j.Kind == "index" && waiting[j.Group] && j.EffectiveSource() == SourceAutomatic {
+			continue
 		}
 		if j.Attempt >= 3 {
 			j.State = "failed"
@@ -50,6 +90,7 @@ func (r *Repository) ClaimSource(owner, source string, now time.Time) (Job, bool
 		j.Updated = now
 		j.StartedAt = now
 		j.DurationSeconds = 0
+		j.TakeoverFrom = residual
 		return *j, true
 	}
 	return Job{}, false

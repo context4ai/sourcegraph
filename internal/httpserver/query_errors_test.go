@@ -72,7 +72,7 @@ func TestQueryLogAdminOnly(t *testing.T) {
 		cookie, admin bool
 		want          int
 	}{
-		{"anonymous", "", false, false, 401}, {"ordinary user", "", true, false, 403}, {"service token", strings.Repeat("a", 32), false, false, 403}, {"personal token", "sgk_example", false, false, 403}, {"admin", "", true, true, 200},
+		{"anonymous", "", false, false, 401}, {"ordinary user", "", true, false, 403}, {"service token", strings.Repeat("a", 32), false, false, 401}, {"invalid personal token", "sgk_example", false, false, 401}, {"admin", "", true, true, 200},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store.admin = test.admin
@@ -115,7 +115,7 @@ func TestQueryLogAdminOnly(t *testing.T) {
 	}{
 		{name: "anonymous delete", want: 401},
 		{name: "ordinary delete", cookie: true, csrf: true, want: 403},
-		{name: "token delete", token: strings.Repeat("a", 32), want: 403},
+		{name: "service token delete", token: strings.Repeat("a", 32), want: 401},
 		{name: "admin without csrf", admin: true, cookie: true, want: 403},
 		{name: "admin clear", admin: true, cookie: true, csrf: true, want: 200},
 	} {

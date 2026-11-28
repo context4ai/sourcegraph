@@ -8,13 +8,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/sitesettings"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/sitesettings"
 
 	deployment "github.com/context4ai/sourcegraph/config"
 	"github.com/context4ai/sourcegraph/internal/identity"
@@ -42,6 +44,9 @@ type Handler struct {
 	client           *http.Client
 	issuer           string
 	userInfoURL      string
+	// queryAuth caches authentications for retrieval requests (query_auth.go).
+	queryAuth     *queryAuthCache
+	queryAuthOnce sync.Once
 }
 type hmacKeys struct{ secret []byte }
 
@@ -382,6 +387,7 @@ func (h *Handler) finishLogin(w http.ResponseWriter, r *http.Request, f Flow, in
 			return
 		}
 	}
+	h.clearQueryAuth()
 	if e = h.store.PutSession(ctx, session); e != nil {
 		fail(w, 503, "AUTH_STORAGE_UNAVAILABLE")
 		return
@@ -393,34 +399,36 @@ func (h *Handler) finishLogin(w http.ResponseWriter, r *http.Request, f Flow, in
 	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
 }
+
+// session resolves the caller: a browser session, or a personal API token
+// (Authorization: Bearer sgk_…), which acts as its owner with the owner's
+// current role.
 func (h *Handler) session(r *http.Request) (Session, User, error) {
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer sgk_") {
+		return h.tokenSession(r)
+	}
 	c, e := r.Cookie(sessionCookie)
-	if e != nil || len(c.Value) > 256 {
+	if e != nil || c.Value == "" || len(c.Value) > 256 {
 		return Session{}, User{}, ErrNotFound
 	}
-	s, e := h.store.GetSession(r.Context(), digest(c.Value))
+	// The value is looked up live; the answer also refreshes or drops the
+	// entry retrieval requests reuse (query_auth.go).
+	g, e := h.confirmSession(r.Context(), c.Value)
+	if errors.Is(e, errSessionMissing) {
+		return Session{}, User{}, ErrNotFound
+	}
 	if e != nil {
-		return s, User{}, e
+		return Session{}, g.user, e
 	}
-	if !s.Expires.After(time.Now()) {
-		return s, User{}, ErrNotFound
+	return g.session, g.user, nil
+}
+
+// sessionValues returns the session cookie value (query_auth.go).
+func sessionValues(r *http.Request) []string {
+	if c, e := r.Cookie(sessionCookie); e == nil && c.Value != "" && len(c.Value) <= 256 {
+		return []string{c.Value}
 	}
-	u, e := h.store.GetUser(r.Context(), s.UserID)
-	if e != nil {
-		return s, u, e
-	}
-	if !u.Enabled {
-		return s, u, ErrNotFound
-	}
-	access, e := readAccess(r.Context(), h.store)
-	if e != nil {
-		return s, u, errors.New("role authority unavailable")
-	}
-	u.Role = access.role(u.ID)
-	if u.Role != roleAdmin && !h.allowRegistration() {
-		return s, u, ErrNotFound
-	}
-	return s, u, nil
+	return nil
 }
 func (h *Handler) rights(u User) (read, admin bool) {
 	return u.Enabled, u.Enabled && u.Role == roleAdmin
@@ -440,10 +448,15 @@ func verifiedDepartment(raw json.RawMessage) string {
 	return value
 }
 func (h *Handler) csrf(r *http.Request, s Session) bool {
+	if s.Token {
+		return true
+	}
 	return r.Header.Get("Origin") == h.config.Origin && r.Header.Get("X-CSRF-Token") != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(s.CSRF)) == 1
 }
 func (h *Handler) authError(w http.ResponseWriter, e error) {
-	if errors.Is(e, ErrNotFound) {
+	if errors.Is(e, ErrRegistrationClosed) {
+		fail(w, 403, "REGISTRATION_CLOSED")
+	} else if errors.Is(e, ErrNotFound) {
 		fail(w, 401, "AUTHENTICATION_REQUIRED")
 	} else {
 		fail(w, 503, "AUTH_STORAGE_UNAVAILABLE")
@@ -459,6 +472,11 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]any{"user": u, "permissions": map[string]bool{"read": read, "manage": admin}, "csrf_token": s.CSRF, "expires_at": s.Expires})
 }
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		// A token is revoked by deleting it (DELETE /auth/api-keys/{id}).
+		fail(w, 400, "TOKEN_LOGOUT_UNSUPPORTED")
+		return
+	}
 	s, _, e := h.session(r)
 	if e != nil {
 		// A stale/disabled session can still be revoked with a same-origin request.
@@ -480,6 +498,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	h.clearQueryAuth()
 	h.cookie(w, sessionCookie, "", time.Time{})
 	h.cookie(w, flowCookie, "", time.Time{})
 	respond(w, 200, map[string]bool{"logged_out": true})

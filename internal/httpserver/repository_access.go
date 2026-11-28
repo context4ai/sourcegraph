@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/context4ai/sourcegraph/internal/codesources"
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/identity"
+	"github.com/context4ai/sourcegraph/internal/publicsite"
 	"github.com/context4ai/sourcegraph/internal/service"
 	"github.com/context4ai/sourcegraph/internal/sitesettings"
 	"github.com/context4ai/sourcegraph/internal/sso"
@@ -23,7 +25,7 @@ func repositoryManagementRoute(path string) bool {
 		Prefix + "/api/admin/v1/repo/commit-options", Prefix + "/api/admin/v1/repo/index/preview", Prefix + "/api/admin/v1/repo/index",
 		Prefix + "/api/admin/v1/repo/cleanup/preview", Prefix + "/api/admin/v1/repo/cleanup",
 		Prefix + "/api/admin/v1/repo/delete/preview", Prefix + "/api/admin/v1/repo/delete",
-		Prefix + "/api/admin/v1/repo/jobs/cancel", Prefix + "/api/admin/v1/repo/purge", Prefix + "/api/admin/v1/repo/managers":
+		Prefix + "/api/admin/v1/repo/jobs/cancel", Prefix + "/api/admin/v1/repo/purge", Prefix + "/api/admin/v1/repo/managers", resumeUpdatesPath, repoQueryErrorsPath:
 		return true
 	}
 	return false
@@ -44,6 +46,12 @@ func delegatedRoute(r *http.Request) bool {
 // deployment credential pass; others need the setting (registration) or to be
 // a manager of the target repository.
 func authorizeDelegated(ctx context.Context, r *http.Request, s *service.Service, settings *sitesettings.Service, repo string) error {
+	// A scoped token manages only repositories in its scope, also an administrator's.
+	if sc, ok := identity.TokenScope(ctx); ok && sc.Restricts() && !registrationRoute(r) && repo != "" {
+		if _, err := s.Repo(ctx, repo); err != nil {
+			return err
+		}
+	}
 	if identity.IsAdmin(ctx) {
 		return nil
 	}
@@ -101,13 +109,14 @@ func accessFailure(r *http.Request, browserAuth *sso.Handler, err error, name, p
 	if browserAuth != nil {
 		site = browserAuth.SiteURL(r)
 	}
+	origin := strings.TrimSuffix(site, publicsite.Base(r))
 	out := &registrationAccessFailure{CodeProvider: provider}
 	// Without a personal identity (the service credential) only the global token applies.
 	if identity.UserID(r.Context()) == "" {
-		out.SettingsURL = site + Prefix + "/settings#code-source-tokens"
+		out.SettingsURL = origin + publicsite.External(r, Prefix+"/settings") + "#code-source-tokens"
 		out.Guidance = fmt.Sprintf("%s cannot be fetched with the global %s token. A site administrator should set a global access token that can read it at %s, then register again. Nothing was registered.", name, source.Name, out.SettingsURL)
 	} else {
-		out.SettingsURL = site + Prefix + "/user-settings#code-source-tokens"
+		out.SettingsURL = origin + publicsite.External(r, Prefix+"/user-settings") + "#code-source-tokens"
 		out.Guidance = fmt.Sprintf("%s cannot be fetched with your %s token or the global one. Bind a personal access token that can read it at %s, then register again. Nothing was registered.", name, source.Name, out.SettingsURL)
 	}
 	return out
@@ -120,13 +129,24 @@ type repositoryView struct {
 	CanManage bool         `json:"can_manage"`
 	Creator   *sso.Person  `json:"creator,omitempty"`
 	Managers  []sso.Person `json:"managers,omitempty"`
+	// Warnings: the request succeeded with an adjusted value.
+	Warnings []service.Warning `json:"warnings,omitempty"`
+	// Sync: how the repository is kept up to date (signed-in callers).
+	Sync *service.SyncSummary `json:"sync,omitempty"`
 }
+
+// syncSummary is set by the runtime from the service.
+var syncSummary func(context.Context, control.Repository) service.SyncSummary
 
 func viewRepository(ctx context.Context, row control.Repository, auth *sso.Handler) repositoryView {
 	user := identity.UserID(ctx)
 	view := repositoryView{Repository: row, CanManage: identity.IsAdmin(ctx) || row.IsManager(user)}
 	if auth == nil || (user == "" && !identity.IsAdmin(ctx)) {
 		return view
+	}
+	if syncSummary != nil {
+		summary := syncSummary(ctx, row)
+		view.Sync = &summary
 	}
 	if row.CreatorID != "" {
 		creator := auth.People(ctx, []string{row.CreatorID})[0]
@@ -141,6 +161,8 @@ func viewRepository(ctx context.Context, row control.Repository, auth *sso.Handl
 type catalogRow struct {
 	service.Summary
 	Managers []sso.Person `json:"managers,omitempty"`
+	// CanManage: the caller may change settings and run maintenance.
+	CanManage bool `json:"can_manage"`
 }
 
 func viewCatalog(ctx context.Context, rows []service.Summary, auth *sso.Handler) any {
@@ -150,7 +172,12 @@ func viewCatalog(ctx context.Context, rows []service.Summary, auth *sso.Handler)
 	people := map[string]sso.Person{}
 	out := make([]catalogRow, 0, len(rows))
 	for _, row := range rows {
-		view := catalogRow{Summary: row}
+		view := catalogRow{Summary: row, CanManage: identity.IsAdmin(ctx)}
+		for _, id := range row.ManagerIDs {
+			if id == identity.UserID(ctx) {
+				view.CanManage = true
+			}
+		}
 		for _, id := range row.ManagerIDs {
 			p, ok := people[id]
 			if !ok {

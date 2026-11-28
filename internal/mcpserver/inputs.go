@@ -39,7 +39,7 @@ type searchInput struct {
 	FixedStrings    bool     `json:"fixed_strings,omitempty" jsonschema:"Like rg -F: match pattern as literal text."`
 	IgnoreCase      bool     `json:"ignore_case,omitempty" jsonschema:"Like rg -i. Default false: case-sensitive."`
 	Glob            []string `json:"glob,omitempty" jsonschema:"Like rg -g: include files matching any glob, e.g. *.go or src/**/*.ts; prefix ! to exclude, e.g. !**/*_test.go or !vendor. A glob without / matches names at any depth."`
-	Paths           []string `json:"paths,omitempty" jsonschema:"Like rg's PATH arguments: repository-relative directories within registered coverage. Omit to search all registered groups at the same commit; missing group observations return SCOPE_NOT_READY, missing searchable indexes INDEX_NOT_READY; never mixed versions."`
+	Paths           []string `json:"paths,omitempty" jsonschema:"Like rg's PATH arguments: repository-relative directories within registered coverage. Omit to search all registered groups at the same commit; all at one commit, never mixed versions. A commit without an index here is searched by scanning its files (Meta.Unindexed)."`
 	Output          string   `json:"output,omitempty" jsonschema:"content (default) returns matching lines; files returns only matched paths, like rg -l."`
 	MaxLinesPerFile int      `json:"max_lines_per_file,omitempty" jsonschema:"Maximum displayed matching lines per file, 1-1000; default 10. Ignored for output=files. Omitted lines are marked."`
 }
@@ -79,8 +79,10 @@ type diffInput struct {
 	Repo  string   `json:"repo" jsonschema:"Canonical namespace/repository, for example context4ai/context; not a URL."`
 	Base  string   `json:"base" jsonschema:"Explicit configured branch or eligible full 40-character lowercase SHA. Resolve once and pin the SHA; no default HEAD."`
 	Head  string   `json:"head" jsonschema:"Explicit configured branch or eligible full 40-character lowercase SHA. Resolve once and pin the SHA; no default HEAD."`
-	First int      `json:"first" jsonschema:"Page size 1-100; required, no default."`
+	First int      `json:"first" jsonschema:"Page size 1-100 (1-1000 with names_only); required, no default."`
 	After string   `json:"after,omitempty" jsonschema:"next_cursor from the previous response for the same base/head commits."`
+	// NamesOnly: metadata only (path, change, object IDs, modes), no patches.
+	NamesOnly bool `json:"names_only,omitempty" jsonschema:"Return only path, change kind, old/new object IDs and modes, without patches; needs only the two commits' trees (no prepared contents). Page size up to 1000."`
 }
 
 type prepareInput struct {
@@ -88,6 +90,8 @@ type prepareInput struct {
 	Repo     string `json:"repo" jsonschema:"Canonical namespace/repository, for example context4ai/context; not a URL."`
 	Revision string `json:"revision,omitempty" jsonschema:"Omit to synchronize and index the default branch; alternatively specify a monitored branch or a full 40-character lowercase SHA within retention. Work is asynchronous; poll availability and reuse the job commit once resolved."`
 	Key      string `json:"idempotency_key" jsonschema:"Stable operation key, 8-128 bytes, no CR/LF/NUL. Reuse for retries; a terminal job needs a new logical operation key to retry work."`
+	// ContentOnly prepares without building the index.
+	ContentOnly bool `json:"content_only,omitempty" jsonschema:"Only make the revision readable (fetch it; download path-group contents) without building its index: read, read_many, list and diff work, search scans files. Not pinned; retention releases it like other snapshots."`
 }
 
 // Infer required fields from non-omitempty tags, then add discoverable bounds.
@@ -109,8 +113,9 @@ func inputSchema[In any](name string) *jsonschema.Schema {
 		}
 	}
 	if p := schema.Properties["first"]; p != nil {
+		// diff allows 1000 for names_only; Service.Diff keeps patches to 100.
 		limit := float64(1000)
-		if name == "diff" || name == "refs" {
+		if name == "refs" {
 			limit = 100
 		}
 		p.Maximum = &limit

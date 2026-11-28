@@ -2,68 +2,49 @@ package sso
 
 import (
 	"context"
-	"crypto/subtle"
 	"net/http"
-	"strings"
 	"time"
-
-	"github.com/context4ai/sourcegraph/internal/identity"
 )
 
 type APIKeyLookup interface {
 	FindAPIKey(context.Context, string) (APIKey, error)
 }
 
-// AuthorizeAPIKey authenticates an enabled user without granting administrative
-// authority. The key reads what its owner reads; index preparation is decided per
-// repository from the owner's current role and repository management.
-// Lookup on every request makes deletion and user disablement effective promptly;
-// authentication never writes last-use timestamps into the query path.
+// AuthorizeAPIKey authenticates an enabled user. The key acts as its owner:
+// it reads and manages what the owner may, including site administration
+// while the owner is an administrator.
+// It looks the token up on every request, so deletion, disablement and role
+// changes apply at once; retrieval requests use AuthorizeAPIKeyForQuery,
+// which may reuse a recent lookup. Authentication never writes last-use
+// timestamps into the query path.
 func (h *Handler) AuthorizeAPIKey(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
-	header := r.Header.Get("Authorization")
-	raw := strings.TrimPrefix(header, "Bearer ")
-	if !strings.HasPrefix(header, "Bearer sgk_") || len(raw) != 47 || strings.ContainsAny(raw, " \t\r\n") {
-		fail(w, 401, "AUTHENTICATION_REQUIRED")
-		return r, false
-	}
-	store, ok := h.store.(APIKeyLookup)
+	raw, ok := bearerAPIKey(r)
 	if !ok {
-		fail(w, 503, "AUTH_STORAGE_UNAVAILABLE")
+		fail(w, 401, "AUTHENTICATION_REQUIRED")
 		return r, false
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	hash := digest(raw)
-	key, err := store.FindAPIKey(ctx, hash)
+	g, err := h.confirmAPIKey(r.Context(), digest(raw))
 	if err != nil {
 		h.authError(w, err)
 		return r, false
 	}
-	if subtle.ConstantTimeCompare([]byte(hash), []byte(key.Hash)) != 1 || key.ID == "" || key.UserID == "" || (key.Expires != nil && !key.Expires.After(time.Now())) {
-		fail(w, 401, "AUTHENTICATION_REQUIRED")
-		return r, false
+	return r.WithContext(apiKeyIdentity(r.Context(), g.user, g.key)), true
+}
+
+// tokenSession resolves a personal API token to its enabled owner, with the
+// owner's current role, for routes that accept a browser session.
+func (h *Handler) tokenSession(r *http.Request) (Session, User, error) {
+	raw, ok := bearerAPIKey(r)
+	if !ok {
+		return Session{}, User{}, ErrNotFound
 	}
-	user, err := h.store.GetUser(ctx, key.UserID)
+	g, err := h.confirmAPIKey(r.Context(), digest(raw))
 	if err != nil {
-		h.authError(w, err)
-		return r, false
+		return Session{}, g.user, err
 	}
-	if !user.Enabled {
-		fail(w, 401, "AUTHENTICATION_REQUIRED")
-		return r, false
+	expires := time.Time{}
+	if g.key.Expires != nil {
+		expires = *g.key.Expires
 	}
-	access, err := readAccess(ctx, h.store)
-	if err != nil {
-		fail(w, 503, "AUTH_STORAGE_UNAVAILABLE")
-		return r, false
-	}
-	if access.role(user.ID) != roleAdmin && !h.allowRegistration() {
-		fail(w, 403, "REGISTRATION_CLOSED")
-		return r, false
-	}
-	next := identity.WithActor(r.Context(), "api-key:"+user.ID+":"+key.ID)
-	if access.role(user.ID) == roleAdmin {
-		next = identity.WithTokenOwnerAdmin(next)
-	}
-	return r.WithContext(next), true
+	return Session{ID: "api-key:" + g.key.ID, UserID: g.user.ID, Expires: expires, Token: true, Scoped: g.key.Scope().Restricts()}, g.user, nil
 }

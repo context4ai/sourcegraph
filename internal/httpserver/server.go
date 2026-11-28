@@ -10,6 +10,7 @@ import (
 
 	"github.com/context4ai/sourcegraph/internal/config"
 	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/publicsite"
 	"github.com/context4ai/sourcegraph/internal/webui"
 )
 
@@ -18,6 +19,9 @@ const Prefix = "/sourcegraph"
 // New exposes only implemented foundation endpoints. No repository data or
 // management mutation is exposed before a trusted registry/access policy exists.
 func New(c config.Config, log *slog.Logger) http.Handler {
+	return publicsite.Wrap(c.PublicSites, foundation(c, log))
+}
+func foundation(c config.Config, log *slog.Logger) http.Handler {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := requestID()
 		w.Header().Set("X-Request-ID", id)

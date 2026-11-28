@@ -4,19 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/contract"
-	"github.com/context4ai/sourcegraph/internal/control"
-	"github.com/context4ai/sourcegraph/internal/gitstore"
-	"github.com/context4ai/sourcegraph/internal/indexer"
 	"os"
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/gitstore"
+	"github.com/context4ai/sourcegraph/internal/indexer"
 )
 
 // Purge is explicit and only removes a disabled tombstone after its grace period.
 // Single-instance locks protect both in-flight reads and background preparation.
 func (s *Service) Purge(ctx context.Context, name string, revision int64) error {
+	if !s.canWrite(control.ID(name)) {
+		return contract.Fail("OWNER_UNAVAILABLE", "This instance no longer holds the repository; retry shortly.", 503)
+	}
 	if !s.preparation.TryLock() {
 		return contract.Fail("PREPARATION_ACTIVE", "Wait for preparation to stop before cleanup.", 409)
 	}
@@ -47,8 +51,12 @@ func (s *Service) Purge(ctx context.Context, name string, revision int64) error 
 		if v.IsDir() || !regexp.MustCompile(`^[0-9]+\.json$`).MatchString(v.Name()) {
 			continue
 		}
+		// Collection may remove a manifest after the listing: nothing to delete.
 		p := filepath.Join(s.Root, "manifests", v.Name())
 		st, e := os.Lstat(p)
+		if os.IsNotExist(e) {
+			continue
+		}
 		if e != nil {
 			return e
 		}
@@ -56,6 +64,9 @@ func (s *Service) Purge(ctx context.Context, name string, revision int64) error 
 			return errors.New("invalid manifest")
 		}
 		b, e := os.ReadFile(p)
+		if os.IsNotExist(e) {
+			continue
+		}
 		if e != nil {
 			return e
 		}
@@ -69,6 +80,7 @@ func (s *Service) Purge(ctx context.Context, name string, revision int64) error 
 		if e = a.Target.Validate(); e != nil {
 			return e
 		}
+		s.retireGeneration(a.Target.RepositoryID)
 		pattern := regexp.MustCompile(`^snapshot-` + regexp.QuoteMeta(v.Name()[:len(v.Name())-5]) + `_[A-Za-z0-9_.-]+\.zoekt$`)
 		for _, shard := range a.Shards {
 			if !pattern.MatchString(shard) {
@@ -78,7 +90,7 @@ func (s *Service) Purge(ctx context.Context, name string, revision int64) error 
 				return e
 			}
 		}
-		if e = os.Remove(p); e != nil {
+		if e = os.Remove(p); e != nil && !os.IsNotExist(e) {
 			return e
 		}
 	}
@@ -86,6 +98,7 @@ func (s *Service) Purge(ctx context.Context, name string, revision int64) error 
 	if e != nil {
 		return e
 	}
+	s.Git.CloseRepositoryReaders(name)
 	if e = os.RemoveAll(filepath.Dir(p)); e != nil {
 		return e
 	}

@@ -45,6 +45,9 @@ func TestUnicodeSearchMatchesRg(t *testing.T) {
 			if !slices.Equal(got, want) {
 				t.Fatalf("engine %v\nrg %v", got, want)
 			}
+			if unindexed := lineMatcherHits(t, p); !slices.Equal(unindexed, got) {
+				t.Fatalf("unindexed %v\nengine %v", unindexed, got)
+			}
 		})
 	}
 	for _, glob := range []string{"unicode/?.ts", "unicode/??.ts", "unicode/???.ts", "unicode/????.ts", "unicode/??????.ts", "unicode/*?.ts", "unicode/?*.ts", "unicode/a???b.ts", "unicode/[aé].ts", "unicode/[!a].ts", "unicode/[!中]*.ts", "unicode/{???,????}.ts"} {
@@ -52,6 +55,9 @@ func TestUnicodeSearchMatchesRg(t *testing.T) {
 			p := Pattern{Text: "marker", Globs: []string{glob}}
 			if got, want := engineHits(t, s, p), toolHits(t, dir, rg, rgArgs(p)...); !slices.Equal(got, want) {
 				t.Fatalf("engine %v\nrg %v", got, want)
+			}
+			if unindexed := lineMatcherHits(t, p); !slices.Equal(unindexed, engineHits(t, s, p)) {
+				t.Fatalf("unindexed %v", unindexed)
 			}
 		})
 	}

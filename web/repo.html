@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>仓库详情 · Context Source Graph</title>
+  <title>仓库详情 · {{brand}}</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/base.css?v=20260927-5">
   <script src="assets/app.js?v=20260927-5"></script>
@@ -19,6 +19,7 @@
       <div class="min-w-0">
         <h1 id="title" class="break-all font-mono text-[clamp(24px,2.8vw,32px)] font-medium leading-tight tracking-tight"></h1>
         <p id="deck" class="mt-2.5 text-[14.5px] leading-6 text-muted"></p>
+        <div id="webhook-state" class="flex flex-wrap items-center gap-x-3"></div>
       </div>
       <div class="flex shrink-0 flex-wrap items-center gap-2">
         <a id="search" class="rounded-control bg-ink px-3 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90" data-en="Search this repository">搜索此仓库</a>
@@ -42,9 +43,12 @@
 
 <script src="assets/management.js"></script>
 <script src="assets/branch-input.js"></script>
+<script src="assets/tag-input.js"></script>
 <script src="assets/path-input.js"></script>
 <script src="assets/repo-maintenance.js"></script>
 <script src="assets/repo-plugins.js"></script>
+<script src="assets/query-error-model.js"></script>
+<script src="assets/query-error-list.js"></script>
 <script src="assets/repo-page.js"></script>
 </body>
 </html>

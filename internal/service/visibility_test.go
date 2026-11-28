@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,7 +22,7 @@ func visibilityFixture() *Service {
 	}}}
 }
 
-func TestPrivateRepositoriesAreVisibleToCreatorManagersAndAdministrators(t *testing.T) {
+func TestNonPublicRepositoriesAreVisibleToSignedInCallers(t *testing.T) {
 	s := visibilityFixture()
 	base := context.Background()
 	all := []string{"org/legacy", "org/managed", "org/private", "org/public"}
@@ -32,13 +33,13 @@ func TestPrivateRepositoriesAreVisibleToCreatorManagersAndAdministrators(t *test
 		want []string
 	}{
 		{"anonymous", identity.WithAnonymous(base, "anon"), public},
-		{"other user session", identity.WithActor(base, "sso:bob"), public},
-		{"other user token", identity.WithActor(base, "api-key:bob:k"), public},
+		{"other user session", identity.WithActor(base, "sso:bob"), all},
+		{"other user token", identity.WithActor(base, "api-key:bob:k"), all},
 		{"creator session", identity.WithActor(base, "sso:alice"), all},
 		{"creator token", identity.WithActor(base, "api-key:alice:k"), all},
-		{"manager token", identity.WithActor(base, "api-key:carol:k"), []string{"org/legacy", "org/managed", "org/public"}},
+		{"manager token", identity.WithActor(base, "api-key:carol:k"), all},
 		{"administrator session", identity.WithAdmin(identity.WithActor(base, "sso:admin")), all},
-		{"administrator token", identity.WithTokenOwnerAdmin(identity.WithActor(base, "api-key:admin:k")), public},
+		{"administrator token", identity.WithTokenOwnerAdmin(identity.WithActor(base, "api-key:admin:k")), all},
 		{"service credential", identity.WithAdmin(base), all},
 		{"background work", base, all},
 	}
@@ -61,14 +62,14 @@ func TestPrivateRepositoriesAreVisibleToCreatorManagersAndAdministrators(t *test
 			var ce *contract.Error
 			if want[name] != (err == nil) {
 				t.Errorf("%s repo %s: %v", c.name, name, err)
-			} else if err != nil && (!errors.As(err, &ce) || ce.Code != "REPOSITORY_NOT_FOUND" || ce.Message != "Repository is not registered.") {
-				t.Errorf("%s repo %s: hidden repository must look unregistered, got %v", c.name, name, err)
+			} else if err != nil && (!errors.As(err, &ce) || ce.Code != "REPOSITORY_SIGN_IN_REQUIRED" || ce.HTTPStatus != 401 || !strings.Contains(ce.Message, name+" is registered but not public")) {
+				t.Errorf("%s repo %s: hidden repository must ask to sign in, got %v", c.name, name, err)
 			}
 		}
 	}
 }
 
-func TestAdministratorTokenPreparesOnlyVisibleRepositories(t *testing.T) {
+func TestPrepareNeedsManagementOfVisibleRepositories(t *testing.T) {
 	s := visibilityFixture()
 	base := context.Background()
 	token := identity.WithTokenOwnerAdmin(identity.WithActor(base, "api-key:admin:k"))
@@ -76,8 +77,8 @@ func TestAdministratorTokenPreparesOnlyVisibleRepositories(t *testing.T) {
 		t.Fatalf("public repository: %v", err)
 	}
 	var ce *contract.Error
-	if err := s.AuthorizePrepare(token, "org/private"); !errors.As(err, &ce) || ce.Code != "REPOSITORY_NOT_FOUND" {
-		t.Fatalf("private repository: %v", err)
+	if err := s.AuthorizePrepare(identity.WithAnonymous(base, "anon"), "org/private"); err == nil {
+		t.Fatal("anonymous caller prepared a non-public repository")
 	}
 	own := identity.WithTokenOwnerAdmin(identity.WithActor(base, "api-key:alice:k"))
 	if err := s.AuthorizePrepare(own, "org/private"); err != nil {
@@ -86,8 +87,8 @@ func TestAdministratorTokenPreparesOnlyVisibleRepositories(t *testing.T) {
 	if err := s.AuthorizePrepare(identity.WithAdmin(identity.WithActor(base, "sso:admin")), "org/private"); err != nil {
 		t.Fatalf("administrator session: %v", err)
 	}
-	if err := s.AuthorizePrepare(identity.WithActor(base, "api-key:bob:k"), "org/private"); !errors.As(err, &ce) || ce.Code != "REPOSITORY_NOT_FOUND" {
-		t.Fatalf("other user's token: %v", err)
+	if err := s.AuthorizePrepare(identity.WithActor(base, "api-key:bob:k"), "org/private"); err == nil || (errors.As(err, &ce) && ce.Code == "REPOSITORY_NOT_FOUND") {
+		t.Fatalf("other user's token sees the repository but must not prepare it: %v", err)
 	}
 }
 
@@ -108,8 +109,8 @@ func TestStatisticsOmitHiddenRepositoryNames(t *testing.T) {
 	if got := names(identity.WithAnonymous(base, "anon")); len(got) != 0 {
 		t.Fatalf("anonymous: %v", got)
 	}
-	// A guessed unregistered name and a hidden private one look the same.
-	if got := names(identity.WithActor(base, "sso:bob")); got["org/private"] || got["org/guessed"] || !got["org/public"] || !got["_overflow"] {
+	// A signed-in user sees non-public repositories, never a guessed unregistered name.
+	if got := names(identity.WithActor(base, "sso:bob")); !got["org/private"] || got["org/guessed"] || !got["org/public"] || !got["_overflow"] {
 		t.Fatalf("other user: %v", got)
 	}
 	if got := names(identity.WithActor(base, "sso:alice")); !got["org/private"] {
@@ -117,5 +118,39 @@ func TestStatisticsOmitHiddenRepositoryNames(t *testing.T) {
 	}
 	if got := names(identity.WithAdmin(base)); !got["org/private"] || !got["org/guessed"] {
 		t.Fatalf("administrator: %v", got)
+	}
+}
+
+// A tag differing only in case from one on another repository reuses its spelling.
+func TestCanonicalTagsReuseExistingSpelling(t *testing.T) {
+	s := visibilityFixture()
+	db := s.DB.(*collectionStore)
+	r := db.repos["org/public"]
+	r.Tags = []string{"Live"}
+	db.repos["org/public"] = r
+	got := s.canonicalTags(context.Background(), []string{"LIVE", "new"}, "org/private")
+	if strings.Join(got, ",") != "Live,new" {
+		t.Fatalf("canonical tags: %v", got)
+	}
+	if got = s.canonicalTags(context.Background(), []string{"LIVE"}, "org/public"); got[0] != "LIVE" {
+		t.Fatalf("own spelling: %v", got)
+	}
+}
+
+// An administrator's token carries WithAdmin too: its scope still limits
+// what it prepares, over MCP as over HTTP.
+func TestAdministratorTokenPreparesOnlyWithinItsScope(t *testing.T) {
+	s := visibilityFixture()
+	token := identity.WithScope(identity.WithAdmin(identity.WithTokenOwnerAdmin(identity.WithActor(context.Background(), "api-key:admin:k"))), identity.Scope{ExcludePublic: true})
+	var ce *contract.Error
+	if err := s.AuthorizePrepare(token, "org/public"); !errors.As(err, &ce) || ce.Code != "REPOSITORY_OUTSIDE_TOKEN_SCOPE" {
+		t.Fatalf("outside scope: %v", err)
+	}
+	if err := s.AuthorizePrepare(token, "org/private"); err != nil {
+		t.Fatalf("inside scope: %v", err)
+	}
+	unscoped := identity.WithAdmin(identity.WithTokenOwnerAdmin(identity.WithActor(context.Background(), "api-key:admin:k")))
+	if err := s.AuthorizePrepare(unscoped, "org/public"); err != nil {
+		t.Fatalf("unscoped administrator token: %v", err)
 	}
 }

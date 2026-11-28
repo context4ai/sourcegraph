@@ -244,15 +244,33 @@ func TestSyncContinuesAfterSuccessfulEviction(t *testing.T) {
 	c3 := remote.commit("three")
 	sync()
 	_ = c2
+	// Over budget, the oldest version loses its index but stays retained
+	// (searchable from Git); its contents are recorded as local.
+	kept := false
 	for _, v := range db.repo.Versions {
-		if v.Commit == c1 || v.Generation == 101 {
-			t.Fatalf("evicted version written back: %+v", db.repo.Versions)
+		if v.Commit == c1 {
+			kept = v.Generation == 0 && v.ContentReady
 		}
 	}
-	if _, err = os.Stat(filepath.Join(root, "index", shard)); !os.IsNotExist(err) {
-		t.Fatalf("evicted index kept: %v", err)
+	if !kept {
+		t.Fatalf("oldest version not kept without its index: %+v", db.repo.Versions)
 	}
-	if _, err = git.Snapshot(ctx, "org/repo", c3); err != nil || len(db.repo.Versions) != 2 {
+	// Other instances may still map the dropped index: its files stay for a
+	// full expiredAge from the drop, then collection removes them.
+	if _, err = os.Stat(filepath.Join(root, "index", shard)); err != nil {
+		t.Fatalf("dropped index removed within its grace: %v", err)
+	}
+	saved := expiredAge
+	expiredAge = 0
+	_, _ = s.reclaimRepository(ctx, "org/repo")
+	expiredAge = saved
+	if _, err = os.Stat(filepath.Join(root, "index", shard)); !os.IsNotExist(err) {
+		t.Fatalf("dropped index kept after its grace: %v", err)
+	}
+	if _, err = git.Snapshot(ctx, "org/repo", c1); err != nil {
+		t.Fatalf("version without index unreadable: %v", err)
+	}
+	if _, err = git.Snapshot(ctx, "org/repo", c3); err != nil || len(db.repo.Versions) != 3 {
 		t.Fatalf("sync after eviction: %v %+v", err, db.repo.Versions)
 	}
 }

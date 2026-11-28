@@ -6,10 +6,79 @@
     "registration_url": "https://console.cloud.google.com/apis/credentials"
   },
   "code_sources": [
-    {"id": "github", "name": "GitHub", "host": "https://github.com", "username": "oauth2", "token_env": "SOURCEGRAPH_GITHUB_TOKEN", "legacy_token_env": "SOURCEGRAPH_GIT_TOKEN", "anonymous": true},
-    {"id": "git", "name": "Git", "host": "", "username": "oauth2", "token_env": "SOURCEGRAPH_CUSTOM_GIT_TOKEN", "editable": true}
+    {
+      "id": "github",
+      "name": "GitHub",
+      "host": "https://github.com",
+      "username": "oauth2",
+      "token_env": "SOURCEGRAPH_GITHUB_TOKEN",
+      "legacy_token_env": "SOURCEGRAPH_GIT_TOKEN",
+      "anonymous": true
+    },
+    {
+      "id": "git",
+      "name": "Git",
+      "host": "",
+      "username": "oauth2",
+      "token_env": "SOURCEGRAPH_CUSTOM_GIT_TOKEN",
+      "editable": true
+    }
   ],
+  "code_source_aliases": {},
   "example_repo": "context4ai/context",
   "public_url": "https://context4ai.org/sourcegraph",
-  "source_repository": "https://github.com/context4ai/sourcegraph"
+  "source_repository": "https://github.com/context4ai/sourcegraph",
+  "sites": [
+    {
+      "id": "default",
+      "label": "Context4AI",
+      "url": "https://context4ai.org/sourcegraph",
+      "note": "Public instance",
+      "summary": {
+        "zh": "Context4AI 公共实例",
+        "en": "The Context4AI public instance"
+      },
+      "notice": {
+        "zh": "Context4AI 公共实例。也可以按部署文档自行部署。",
+        "en": "The Context4AI public instance. You can also deploy your own; see the deployment guide."
+      },
+      "cli": "the Context4AI public instance",
+      "skill": {
+        "label": "Context4AI (default)",
+        "use": "The public instance. Point the CLI at your own deployment with --url."
+      },
+      "readme_label": "Context4AI (default)"
+    }
+  ],
+  "default_site": "default",
+  "site_aliases": {},
+  "topology_diagram": false,
+  "cli": {
+    "package": "@c4a/sourcegraph",
+    "registry": "https://registry.npmjs.org",
+    "install": "npm i -g https://github.com/context4ai/sourcegraph/releases/latest/download/sourcegraph-cli.tgz"
+  },
+  "skill": {
+    "name": "sourcegraph",
+    "install": "npx skills add context4ai/sourcegraph --skill sourcegraph",
+    "market_url": "https://github.com/context4ai/sourcegraph/tree/main/skills/sourcegraph",
+    "sites_note": "Self-hosted deployments work the same way: use their address with --url or in the MCP configuration. MCP addresses add `/mcp?plugins=auto`."
+  },
+  "mcp_server_name": "sourcegraph",
+  "docs": {
+    "home": "https://github.com/context4ai/sourcegraph#readme",
+    "http_mcp": "https://github.com/context4ai/sourcegraph/blob/main/docs/interfaces.md",
+    "cli": "https://github.com/context4ai/sourcegraph/blob/main/cli/README.md"
+  },
+  "sites_intro": {
+    "zh": "公共实例",
+    "en": "Public instance"
+  },
+  "brand": "Context Sourcegraph",
+  "credit": "Open source on GitHub",
+  "about": {
+    "zh": "Context Sourcegraph 是开源的代码检索服务：按固定提交搜索、读取已登记的 Git 仓库，提供 HTTP、MCP 和 CLI。",
+    "en": "Context Sourcegraph is an open-source code search service: search and read registered Git repositories at pinned commits over HTTP, MCP and a CLI."
+  },
+  "search_default_repo": "context4ai/sourcegraph"
 }

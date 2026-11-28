@@ -2,13 +2,14 @@ package service
 
 import (
 	"context"
-	"github.com/context4ai/sourcegraph/internal/contract"
-	"github.com/context4ai/sourcegraph/internal/querylog"
 	"io"
 	"log/slog"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/querylog"
 )
 
 func TestQueryFailuresShareLog(t *testing.T) {

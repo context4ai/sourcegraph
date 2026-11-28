@@ -18,8 +18,10 @@ type registrationRequest struct {
 		Days          *int     `json:"days"`
 		Count         *int     `json:"count"`
 	} `json:"policy"`
-	GitTimeoutMinutes   int  `json:"git_timeout_minutes"`
-	SyncIntervalMinutes *int `json:"sync_interval_minutes"`
+	GitTimeoutMinutes   int      `json:"git_timeout_minutes"`
+	SyncIntervalMinutes *int     `json:"sync_interval_minutes"`
+	Tags                []string `json:"tags"`
+	ManualUpdates       bool     `json:"manual_updates"`
 }
 
 // Omitted retention adopts the server's current cached site defaults. Explicit

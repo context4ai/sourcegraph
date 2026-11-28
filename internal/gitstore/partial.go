@@ -22,7 +22,7 @@ func credentialEnv(remote string, o FetchOptions) []string {
 	if u, err := url.Parse(remote); err == nil {
 		host = u.Host
 	}
-	return []string{"SOURCEGRAPH_GIT_TOKEN=" + o.Token, "SOURCEGRAPH_GIT_HOST=" + host, "SOURCEGRAPH_GIT_USERNAME=" + o.Username}
+	return append([]string{"SOURCEGRAPH_GIT_TOKEN=" + o.Token, "SOURCEGRAPH_GIT_HOST=" + host, "SOURCEGRAPH_GIT_USERNAME=" + o.Username}, o.ProxyEnv...)
 }
 func fetchConfiguration(o FetchOptions) []string {
 	return []string{"-c", "credential.helper=", "-c", "credential.helper=" + o.CredentialHelper, "-c", "credential.useHttpPath=true", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.version=2", "-c", "gc.auto=0"}
@@ -169,6 +169,7 @@ func (s *Store) HydrateEntries(ctx context.Context, repo, commit string, entries
 			}
 		}()
 		err = c.Run()
+		NotePeak(batchCtx, c.ProcessState)
 		// A per-batch monitor must stop without cancelling subsequent batches.
 		batchCancel()
 		<-done

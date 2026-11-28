@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/context4ai/sourcegraph/internal/contract"
 	"io"
 	"regexp"
 	"strings"
@@ -78,11 +79,29 @@ func searchTextWithOptions(value any, options searchInput) string {
 	}
 	filesOnly := options.Output == "files" || meta["FilesOnly"] == true
 	b.add(fmt.Sprintf("Repository: %s\nCommit: %s\nStatus: %s\nPartial: %s\nTruncated: %s\n", jsonText(meta["Repository"]), jsonText(meta["Commit"]), jsonText(meta["Status"]), jsonText(meta["Partial"]), jsonText(meta["Truncated"])))
+	if h, ok := meta["ServedHead"].(*contract.ServedHead); ok {
+		b.add(servedHeadText(h))
+	}
 	if filesOnly {
 		b.add("Output: files (paths only; no line excerpts requested or available).\n")
 	}
 	if meta["TruncationReason"] == "response_bytes" {
 		b.add(fmt.Sprintf("Response byte budget reached. FilesOnly: %s. Results/context were reduced; narrow the query or read a returned file at this commit.\n", jsonText(meta["FilesOnly"])))
+	}
+	if h, ok := meta["Hybrid"].(map[string]any); ok {
+		b.add(fmt.Sprintf("Hybrid: answered from the index of %s plus the %s files changed since (exact for this commit).\n", jsonText(h["Base"]), jsonText(h["ChangedFiles"])))
+	}
+	if meta["Unindexed"] == true {
+		b.add(fmt.Sprintf("Unindexed: true (Git objects scanned without an index). StopReason: %s; CandidateFiles: %s; ScannedFiles: %s; ScannedBytes: %s; SkippedLargeFiles: %s; SkippedBinaryFiles: %s; SkippedGeneratedFiles: %s\n", jsonText(meta["StopReason"]), jsonText(meta["CandidateFiles"]), jsonText(meta["ScannedFiles"]), jsonText(meta["ScannedBytes"]), jsonText(meta["SkippedLargeFiles"]), jsonText(meta["SkippedBinaryFiles"]), jsonText(meta["SkippedGeneratedFiles"])))
+		if reason, _ := meta["StopReason"].(string); reason != "complete" {
+			b.add("The scan stopped early (" + reason + "): files after that point were not searched. Narrow paths or glob and search again.\n")
+		}
+		if n, _ := meta["MissingObjects"].(float64); n > 0 {
+			b.add(fmt.Sprintf("MissingObjects: %d file(s) could not be read (objects missing locally); they were not searched.\n", int(n)))
+		}
+		if groups, ok := meta["UncoveredGroups"]; ok {
+			b.add("UncoveredGroups: " + jsonText(groups) + " (content not local at this commit; not searched). Prepare those groups to include them.\n")
+		}
 	}
 	b.add(fmt.Sprintf("Coverage: IndexMode=%s; Profile=%s; CompleteRepository=%s; IndexedDocuments=%s\n", jsonText(coverage["IndexMode"]), jsonText(coverage["Profile"]), jsonText(coverage["CompleteRepository"]), jsonText(coverage["IndexedDocuments"])))
 	if mode, ok := coverage["Symlinks"].(string); ok {

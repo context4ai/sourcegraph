@@ -9,7 +9,7 @@ root = Path(sys.argv[1])
 manifest = dict(schema=1, revision=sys.argv[2], engine_version=sys.argv[3],
                 os=sys.argv[4], arch=sys.argv[5], mode=sys.argv[6],
                 go_version=subprocess.check_output(['go', 'env', 'GOVERSION'], text=True).strip(),
-                data_format='foundation-1', files={})
+                data_format='shared-1', files={})
 for path in sorted(root.rglob('*')):
     if path.is_symlink():
         raise ValueError('artifact must not contain symlinks')

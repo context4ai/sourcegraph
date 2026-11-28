@@ -11,6 +11,8 @@
   --danger: 0.577 0.245 27;
   --ok: 0.627 0.17 149;
   --warn: 0.769 0.188 70;
+  /* Warning text: the same hue, dark enough to read on paper. */
+  --warn-ink: 0.66 0.15 70;
   --hit: 0.93 0.11 95;
   --glint: 0.82 0.14 82;
   --page-width: 1280px;
@@ -25,6 +27,7 @@
   --sand: 0.275 0.004 var(--tint);
   --muted: 0.708 0.004 var(--tint);
   --danger: 0.704 0.191 22;
+  --warn-ink: 0.727 0.145 76;
   --hit: 0.46 0.09 88;
   color-scheme: dark;
 }
@@ -68,6 +71,8 @@ mark.hit { background: oklch(var(--hit)); color: inherit; border-radius: 2px; pa
 
 /* Status dot. Live is the only animated one. */
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 9999px; background: currentColor; }
+/* Status dots keep the standard amber; only warning text uses the darker ink. */
+.dot.text-warn { background: oklch(var(--warn)); }
 .dot-live { color: oklch(var(--live)); animation: dot-live 1.4s ease-in-out infinite; }
 @keyframes dot-live { 50% { opacity: 0.35; } }
 

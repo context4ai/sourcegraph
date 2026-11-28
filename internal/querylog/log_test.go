@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 	"go.mongodb.org/mongo-driver/bson"
 	"io"
 	"log/slog"
@@ -190,5 +191,49 @@ func TestBatchCountersSurviveTruncatedContextAndStorage(t *testing.T) {
 	var decoded Entry
 	if err = bson.Unmarshal(raw, &decoded); err != nil || decoded.Batch == nil || *decoded.Batch != want {
 		t.Fatalf("storage roundtrip: %+v %v", decoded, err)
+	}
+}
+
+func TestLevelSeparatesWarningsFromErrors(t *testing.T) {
+	l := New(nil)
+	l.Record(context.Background(), "", "", "org/none", "search", time.Now(), nil, contract.NotRegistered())
+	l.Record(context.Background(), "", "", "org/private", "search", time.Now(), nil, contract.Fail("REPOSITORY_NOT_FOUND", "Repository is not registered.", 404))
+	if e := <-l.queue; e.Level != "warning" {
+		t.Fatalf("unregistered repository: %q", e.Level)
+	}
+	if e := <-l.queue; e.Level != "error" {
+		t.Fatalf("other refusal: %q", e.Level)
+	}
+}
+
+func TestCanceledAndSlowQueriesKeepSteps(t *testing.T) {
+	l := New(nil)
+	start := time.Now().Add(-1500 * time.Millisecond)
+	ctx := stagetime.With(context.Background(), stagetime.New(start, "lock_wait"))
+	l.Record(ctx, "", "", "org/app", "read", time.Now(), nil, context.Canceled)
+	l.Record(ctx, "", "", "org/app", "read", time.Now(), nil, context.DeadlineExceeded)
+	l.Record(ctx, "", "", "org/app", "read", start, nil, contract.Fail("GIT_OPERATION_FAILED", "x", 500))
+	fresh := stagetime.With(context.Background(), stagetime.New(time.Now(), "lock_wait"))
+	l.Record(fresh, "", "", "org/app", "read", time.Now(), nil, contract.Fail("GIT_OPERATION_FAILED", "x", 500))
+	l.Record(context.Background(), "", "", "org/app", "search", time.Now(), nil, context.Canceled)
+	// A quick query after a slow authentication keeps its steps and total.
+	l.Record(ctx, "", "", "org/app", "read", time.Now(), nil, contract.Fail("GIT_OPERATION_FAILED", "x", 500))
+	if e := <-l.queue; e.Code != "QUERY_CANCELED" || e.Level != "error" || len(e.Stages) != 1 || !e.Stages[0].Final {
+		t.Fatalf("canceled: %+v", e)
+	}
+	if e := <-l.queue; e.Code != "QUERY_TIMEOUT" || e.Level != "error" || len(e.Stages) != 1 {
+		t.Fatalf("timeout: %+v", e)
+	}
+	if e := <-l.queue; e.Level != "error" || len(e.Stages) != 1 {
+		t.Fatalf("slow failure: %+v", e)
+	}
+	if e := <-l.queue; e.Stages != nil {
+		t.Fatalf("fast failure kept steps: %+v", e)
+	}
+	if e := <-l.queue; e.Code != "QUERY_CANCELED" || e.Stages != nil {
+		t.Fatalf("canceled query without a timer: %+v", e)
+	}
+	if e := <-l.queue; len(e.Stages) != 1 || e.TotalMS < 1500 || e.DurationMS > 100 {
+		t.Fatalf("slow authentication: %+v", e)
 	}
 }

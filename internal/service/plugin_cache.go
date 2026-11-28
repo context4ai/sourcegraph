@@ -225,6 +225,10 @@ func (s *Service) runPlugins(ctx context.Context) {
 			}
 			for _, r := range rows {
 				after = r.ID
+				// Other instances compile on demand when a read needs it.
+				if !s.canWrite(r.ID) {
+					continue
+				}
 				prepareHeads(r)
 			}
 			if len(rows) < 100 {

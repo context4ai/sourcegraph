@@ -75,6 +75,9 @@ func run() error {
 		}
 		defer db.Close(context.Background())
 		repos = db
+		if e := httpserver.EnsureCLIFlowIndex(ctx, db.AuthDatabase()); e != nil {
+			slog.Warn("sign-in request index unavailable", "error", e)
+		}
 		auth = &sso.MongoStore{DB: db.AuthDatabase()}
 		settingsDB = &sitesettings.MongoStore{DB: db.AuthDatabase()}
 		openSecrets = func() (*secretstore.Store, error) { return secretstore.New(ctx, db.AuthDatabase()) }

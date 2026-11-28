@@ -1,0 +1,12 @@
+{
+  "name": "sourcegraph",
+  "description": "Search and read code in a Sourcegraph service at pinned commits, and register or maintain its repositories, through MCP or the sourcegraph CLI.",
+  "version": "0.5.0",
+  "author": {
+    "name": "context4ai"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/context4ai/sourcegraph",
+  "keywords": ["sourcegraph", "code-search", "mcp", "agent-skill"],
+  "skills": ["./skills/sourcegraph"]
+}

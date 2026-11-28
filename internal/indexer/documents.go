@@ -15,6 +15,8 @@ import (
 // Options are per-repository index settings. They apply to the next build;
 // published generations keep the settings they were built with.
 type Options struct {
+	// GitEpoch selects the repository's Git directory generation.
+	GitEpoch                int
 	CheckStorage            func(string) error
 	unsupportedPathsSkipped bool
 	// SkipGenerated leaves minified JavaScript/CSS and source maps out of the
@@ -54,7 +56,11 @@ func Generated(name string, content []byte) bool {
 // and the commit ID are the repository's own; nothing is rewritten.
 func (b Builder) indexBlobs(ctx context.Context, store *gitstore.Store, t zoektclient.Target, entries []gitstore.Entry, metadata map[string]string, opts Options) (Artifact, error) {
 	artifact := Artifact{Target: t}
-	stage, err := os.MkdirTemp(b.Root, ".index-stage-")
+	stageRoot := b.StageRoot
+	if stageRoot == "" {
+		stageRoot = b.Root
+	}
+	stage, err := os.MkdirTemp(stageRoot, ".index-stage-")
 	if err != nil {
 		return artifact, err
 	}

@@ -17,9 +17,23 @@ func (s *Store) ReadBlobPath(ctx context.Context, repo, commit, path string, lim
 	if limit < 1 {
 		return nil, contract.Fail("INVALID_LIMIT", "Invalid blob budget.", 400)
 	}
-	p, e := s.fixed(ctx, repo, commit)
+	p, pooled, e := s.fixedReader(ctx, repo, commit)
 	if e != nil {
 		return nil, e
+	}
+	// A regular file comes from the reader pool as raw bytes (no text checks,
+	// no links); everything else is answered below as before.
+	if pooled {
+		data, _, tooLarge, ok, e := s.readers.blob(ctx, p, commit, path, int64(limit), false, s.commandTimeout(ctx))
+		if e != nil {
+			return nil, e
+		}
+		if tooLarge {
+			return nil, contract.Fail("PLUGIN_FILE_TOO_LARGE", "File exceeds configured plugin read budget.", 422)
+		}
+		if ok {
+			return data, nil
+		}
 	}
 	entry, e := s.entry(ctx, p, commit, path)
 	if e != nil {

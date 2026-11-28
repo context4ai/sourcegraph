@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/contract"
-	"github.com/context4ai/sourcegraph/internal/control"
-	"github.com/context4ai/sourcegraph/internal/indexer"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -15,11 +12,19 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/indexer"
+	"github.com/context4ai/sourcegraph/internal/zoektclient"
 )
 
-// expiredAge keeps a just-written manifest out of collection while its build
-// is still publishing it.
-const expiredAge = 5 * time.Minute
+// expiredAge keeps a manifest out of collection for a while after it was
+// written or its index was dropped (dropping touches it): a build may still be
+// publishing it, and other instances sharing the storage may still map its
+// shards. It exceeds the engine's idle close (zoektclient.LocalIdleTimeout),
+// so no instance holds a generation unreferenced this long.
+var expiredAge = zoektclient.LocalIdleTimeout + 5*time.Minute
 
 var manifestName = regexp.MustCompile(`^[0-9]+\.json$`)
 
@@ -88,6 +93,9 @@ func (s *Service) Collect(ctx context.Context) (CollectionStatus, error) {
 			reason = "round_budget_exhausted"
 			break
 		}
+		if !s.canWrite(control.ID(name)) {
+			continue
+		}
 		release, ok := s.acquireRepository(name)
 		if !ok {
 			round.BusyRepositories++
@@ -130,15 +138,28 @@ func (s *Service) collectPendingGit(ctx context.Context) {
 		}
 		for _, r := range rows {
 			after = r.ID
-			if ctx.Err() != nil || !r.Enabled || r.Deleted || !s.gitReclaimPending(r) {
+			if ctx.Err() != nil || !s.canWrite(r.ID) {
+				continue
+			}
+			retired := s.authority != nil && (len(r.RetiredGitDirs) > 0 || !r.Deleted)
+			pending := r.Enabled && !r.Deleted && s.gitReclaimPending(r)
+			if !pending && !retired {
 				continue
 			}
 			release, ok := s.acquireRepository(r.Name)
 			if !ok {
 				continue
 			}
-			repoCtx, cancel := context.WithTimeout(ctx, time.Duration(s.gitTimeoutMinutes(r))*time.Minute)
-			s.finishGitReclaim(repoCtx, r)
+			gitTimeout := time.Duration(s.gitTimeoutMinutes(r)) * time.Minute
+			repoCtx, cancel := context.WithTimeout(jobGitContext(ctx, s.gitTimeoutMinutes(r)), gitTimeout)
+			untrack := s.trackWork(r.Name, cancel)
+			if pending {
+				s.finishGitReclaim(repoCtx, r)
+			}
+			if retired && repoCtx.Err() == nil && s.canWrite(r.ID) {
+				s.reapGitGenerations(repoCtx, r)
+			}
+			untrack()
 			cancel()
 			release()
 		}
@@ -305,6 +326,17 @@ func (s *Service) retireUnreferenced(ctx context.Context, name string, candidate
 		res.err = err
 		return res
 	}
+	if s.authority != nil && registered && s.hasRunningJob(ctx, name) {
+		// A writer whose lease expired may still publish one of these
+		// generations until a claim fences its job; collect after that.
+		for _, c := range candidates {
+			if !referenced[c.artifact.Target.RepositoryID] {
+				res.pending++
+				res.pendingBytes += c.bytes
+			}
+		}
+		return res
+	}
 	for _, c := range candidates {
 		if referenced[c.artifact.Target.RepositoryID] {
 			continue
@@ -337,6 +369,7 @@ func (s *Service) retireUnreferenced(ctx context.Context, name string, candidate
 }
 
 func (s *Service) removeGeneration(a indexer.Artifact) error {
+	s.retireGeneration(a.Target.RepositoryID)
 	for _, shard := range a.Shards {
 		if err := os.Remove(filepath.Join(s.Root, "index", shard)); err != nil && !os.IsNotExist(err) {
 			return err
@@ -366,4 +399,19 @@ func (s *Service) reclaimRepository(ctx context.Context, name string) (int, erro
 	}
 	res := s.retireUnreferenced(ctx, name, candidates)
 	return res.removed, res.err
+}
+
+// hasRunningJob reports whether any job of the repository is still marked
+// running (including expired leases, which only a new claim fences).
+func (s *Service) hasRunningJob(ctx context.Context, name string) bool {
+	r, err := s.DB.Get(ctx, name)
+	if err != nil {
+		return true
+	}
+	for _, j := range r.Jobs {
+		if j.State == "running" {
+			return true
+		}
+	}
+	return false
 }

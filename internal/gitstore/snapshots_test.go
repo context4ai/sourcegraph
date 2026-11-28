@@ -128,6 +128,19 @@ func TestShallowSnapshotsIncrementalHistoricalAndCollection(t *testing.T) {
 			if _, e = s.Snapshot(ctx, "org/repo", old); e != nil {
 				t.Fatal(e)
 			}
+			// A version leaving by retention is collected by the daily rewrite,
+			// not at once: the objects stay until then.
+			if e = s.RetainSnapshots(ctx, "org/repo", []string{head, next}); e != nil {
+				t.Fatal(e)
+			}
+			if _, e = s.run(ctx, p, 1024, "cat-file", "-e", old); e != nil {
+				t.Fatal("retention rewrote the repository before the daily collection")
+			}
+			// An eviction that needs the space invalidates the marker: the next
+			// collection rewrites at once.
+			if e = s.InvalidateRetention("org/repo"); e != nil {
+				t.Fatal(e)
+			}
 			// Retained snapshots stay readable while replacement packs are published.
 			stop := make(chan struct{})
 			reads := make(chan error, 1)

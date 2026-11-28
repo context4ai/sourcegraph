@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Context Source</title>
+  <title>{{brand}}</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/base.css?v=20260927-5">
   <script src="assets/clients.js?v=20260927-5"></script>
@@ -98,8 +98,14 @@
     <div class="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
       <div>
         <h2 class="type-section" data-en="Connect your agent">接入你的 Agent</h2>
-        <p class="type-deck mt-4" data-en="Copy the config for your tool. Your agent can then search, read and diff these repositories">复制对应工具的配置，Agent 就能搜索、阅读和对比这里的仓库</p>
-        <a href="/sourcegraph/connect" class="mt-4 inline-block text-[14px] text-muted underline-offset-2 hover:text-ink hover:underline" data-en="More about connecting">了解更多接入详情</a>
+        <p class="type-deck mt-4" data-en="Copy the config for your tool. Skills, MCP and the CLI do everything the website does">复制右侧配置即可接入，Skill、MCP、CLI 与网站能力一致</p>
+        <ul class="mt-6 space-y-3">
+          <li class="flex items-baseline gap-4"><span class="w-16 shrink-0 text-[13.5px] text-muted" data-en="Sign in">登录</span><span class="min-w-0 text-[14px] leading-relaxed" data-en="One browser approval signs in the CLI; with a token, MCP acts as you">浏览器一键登录 CLI；MCP 带上 Token 即以你的身份访问</span></li>
+          <li class="flex items-baseline gap-4"><span class="w-16 shrink-0 text-[13.5px] text-muted" data-en="Query">查询</span><span class="min-w-0 text-[14px] leading-relaxed" data-en="Search, read and diff any indexed version, written as for rg">搜索、阅读、对比任意已索引的版本，写法与 rg 一致</span></li>
+          <li class="flex items-baseline gap-4"><span class="w-16 shrink-0 text-[13.5px] text-muted" data-en="Maintain">维护</span><span class="min-w-0 text-[14px] leading-relaxed" data-en="Register repositories, change settings and manage jobs from MCP or the CLI">登记仓库、修改设置、管理任务，MCP 和 CLI 都能完成</span></li>
+          <li class="flex items-baseline gap-4"><span class="w-16 shrink-0 text-[13.5px] text-muted" data-en="Auto update">自动更新</span><span class="min-w-0 text-[14px] leading-relaxed" data-en="Registered repositories are checked on a schedule and indexed when they change">已登记的仓库按计划检查，有变化时自动更新索引</span></li>
+        </ul>
+        <a href="/sourcegraph/connect" class="mt-6 inline-block text-[14px] text-muted underline-offset-2 hover:text-ink hover:underline" data-en="More about connecting">了解更多接入详情</a>
       </div>
       <div id="client-panel" class="min-w-0"></div>
     </div>
@@ -128,11 +134,11 @@
   <section class="mt-24 border-t rule pt-14">
     <div class="flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h2 class="type-section" data-en="Searchable repositories">可以搜索的仓库</h2>
+        <h2 class="type-section"><span data-en="Accessible repositories">可访问仓库</span><span id="ledger-count" class="type-fig ml-3 align-middle"></span></h2>
         <p class="type-deck lede mt-3" data-en="Administrators can register repositories on their own deployment">管理员可在自己的部署中登记更多仓库</p>
       </div>
       <div class="flex items-center gap-2">
-        <a href="/sourcegraph/repos" class="rounded-control px-3 py-1.5 text-[13.5px] text-muted hover:bg-sand hover:text-ink" data-en="All repositories">全部仓库</a>
+        <a href="/sourcegraph/repos" class="rounded-control px-3 py-1.5 text-[13.5px] text-muted hover:bg-sand hover:text-ink" data-en="Repository list">仓库列表</a>
         <a href="/sourcegraph/repos#new" id="add-repo" class="flex items-center gap-1.5 rounded-control bg-ink px-3 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90"></a>
       </div>
     </div>
@@ -142,6 +148,7 @@
         <tbody id="ledger"></tbody>
       </table>
     </div>
+    <div id="ledger-more" class="mt-4 hidden text-center"></div>
   </section>
 </main>
 

@@ -16,8 +16,10 @@ func sortEntries(entries []Entry) {
 }
 
 type File struct {
-	Via               string `json:",omitempty"`
-	FollowError       string `json:",omitempty"`
+	// ServedHead: a branch request was answered from an older, fully indexed head.
+	ServedHead        *contract.ServedHead `json:",omitempty"`
+	Via               string               `json:",omitempty"`
+	FollowError       string               `json:",omitempty"`
 	Path              string
 	BlobOID           string
 	Commit            string
@@ -35,7 +37,7 @@ type File struct {
 // prefix reads at most limit bytes of a blob and kills the producer on a bounded
 // read. No shell, pager, textconv, checkout or symlink traversal is involved.
 func (s *Store) prefix(ctx context.Context, p, oid string, limit int) ([]byte, error) {
-	bounded, cancel := context.WithTimeout(ctx, s.timeout)
+	bounded, cancel := context.WithTimeout(ctx, s.commandTimeout(ctx))
 	defer cancel()
 	c := s.command(bounded, p, "cat-file", "blob", oid)
 	c.Stderr = io.Discard

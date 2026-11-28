@@ -3,10 +3,12 @@
  const A=App,t=A.t,$=s=>document.querySelector(s);
  let current=null,busy=false;
  const allowed=()=>!!A.user()&&A.canManage();
- function controls(){const off=busy||!current||!allowed();$('#storage-fields').disabled=off;$('#storage-save').disabled=off;$('#storage-reload').disabled=busy||!allowed();}
+ // A deployment that fixes the data directory (shared by all instances) shows it read-only.
+ const fixed=()=>!!(current&&current.fixed);
+ function controls(){const off=busy||!current||!allowed()||fixed();$('#storage-warning').classList.toggle('hidden',fixed());$('#storage-save').classList.toggle('hidden',fixed());$('#storage-fields').disabled=off;$('#storage-save').disabled=off;$('#storage-reload').disabled=busy||!allowed();}
  function status(text,error=false){$('#storage-status').textContent=text;$('#storage-status').classList.toggle('text-danger',error);}
 
- async function load(){if(busy||!allowed())return;busy=true;controls();try{current=await API.request('/api/admin/settings/storage');$('#storage-base').value=current.values.base_directory;status(current.cleanup_pending?t('旧数据还没清理完，再保存一次重试','Old data cleanup is pending. Save again to retry'):'',current.cleanup_pending);}catch(e){status(e.message,true);}finally{busy=false;controls();}}
+ async function load(){if(busy||!allowed())return;busy=true;controls();try{current=await API.request('/api/admin/settings/storage');$('#storage-base').value=current.values.base_directory;status(fixed()?t('由部署固定，所有实例共享，不能在这里修改','Fixed by the deployment and shared by all instances; it cannot be changed here'):current.cleanup_pending?t('旧数据还没清理完，再保存一次重试','Old data cleanup is pending. Save again to retry'):'',current.cleanup_pending);}catch(e){status(e.message,true);}finally{busy=false;controls();}}
   $('#storage-reload').onclick=load;
  $('#storage-form').onsubmit=async function(e){
   e.preventDefault();if(busy||!current||!allowed())return;

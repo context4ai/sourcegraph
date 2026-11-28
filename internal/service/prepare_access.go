@@ -12,12 +12,14 @@ import (
 // repository's managers through their session or personal token. An
 // administrator's token prepares only repositories it can see.
 func (s *Service) AuthorizePrepare(ctx context.Context, name string) error {
-	if identity.IsAdmin(ctx) {
-		return nil
-	}
+	// A token is also marked WithAdmin, so check its scope before the
+	// administrator shortcut, as the HTTP route does.
 	if identity.TokenOwnerAdmin(ctx) {
 		_, err := s.Repo(ctx, name)
 		return err
+	}
+	if identity.IsAdmin(ctx) {
+		return nil
 	}
 	user := identity.UserID(ctx)
 	if user == "" || identity.IsAnonymous(ctx) {
@@ -38,6 +40,11 @@ func (s *Service) AuthorizePrepare(ctx context.Context, name string) error {
 func (s *Service) ManagesAnyRepository(ctx context.Context, user string) (bool, error) {
 	if user == "" {
 		return false, nil
+	}
+	if indexed, ok := s.DB.(interface {
+		ManagesAny(context.Context, string) (bool, error)
+	}); ok {
+		return indexed.ManagesAny(ctx, user)
 	}
 	after := ""
 	for {

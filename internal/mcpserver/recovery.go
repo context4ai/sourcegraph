@@ -32,6 +32,10 @@ func recoveryMessage(code, message string, canPrepare bool) string {
 		description = "The requested searchable index is not ready or fully loaded. A known file may be readable at the same SHA in full mode; monorepo content still requires its group prepared."
 	case "CONTENT_NOT_READY":
 		description = "The requested group's file content is not prepared at this SHA. This is missing material, not an empty file."
+	case "REVISION_NOT_SEARCHABLE":
+		return message + " Search one of the listed commits (or the branch) instead; retrying this commit will not help until it is synchronized and indexed."
+	case "SEARCH_BUSY":
+		return message + " Retry once after the indicated delay; do not loop."
 	case "SCOPE_NOT_READY":
 		description = "A selected path group has no observation for this SHA. The response cannot combine different commits."
 	case "REPOSITORY_STORAGE_MISSING":

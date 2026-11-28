@@ -45,7 +45,7 @@ func (s *Store) RecentCommits(ctx context.Context, repo, head string, count int)
 }
 
 func (s *Store) IsAncestor(ctx context.Context, repo, commit, head string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, s.commandTimeout(ctx))
 	defer cancel()
 	p, err := s.fixed(ctx, repo, commit)
 	if err != nil {

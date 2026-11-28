@@ -23,6 +23,9 @@ It is built for the workload AI coding agents generate: many small, precise `sea
 - **Agent-ready.** A stateless Streamable HTTP MCP endpoint works with any MCP client; anonymous access is read-only and limited to public repositories.
 - **Snapshot retention.** Shallow branch-head synchronization, on-demand pinned SHAs and per-repository storage budgets; see [snapshot configuration](docs/snapshots.md).
 - **Small footprint.** One process manages Git mirrors, the Zoekt child process and background indexing. SQLite by default; PostgreSQL and MongoDB are supported.
+- **Search without waiting for an index.** A commit that has no index yet is still searched — from the nearest index plus the files changed since, or by scanning its files — and the answer says so (`Meta.Hybrid`, `Meta.Unindexed`).
+- **Checkout-free knowledge updates.** Metadata-only diffs, raw blobs (one or a batch), recursive directory listings and an availability check for a commit and paths let tools such as [Context](https://github.com/context4ai/context) update knowledge without cloning; see [remote reads](docs/interfaces.md#remote-reads).
+- **Tags, token scopes and manual updates.** Label repositories with tags, narrow personal tokens to tagged or non-public repositories, and register repositories that update only on request.
 - **Extensible reads.** Repositories can ship Wasm plugins (`<name>.sourcegraph.wasm`) that change how `read` and `read_many` present files. See [repository plugins](docs/ref/repository-plugins.md).
 
 ## Performance
@@ -60,6 +63,16 @@ curl -s -X POST 'https://context4ai.org/sourcegraph/api/search?repo=context4ai/c
   -H 'content-type: application/json' \
   -d '{"Pattern":"TODO","FixedStrings":true}'
 ```
+
+Or use the CLI and the agent skill:
+
+```sh
+npm i -g https://github.com/context4ai/sourcegraph/releases/latest/download/sourcegraph-cli.tgz
+sourcegraph search -r context4ai/sourcegraph -g '*.go' 'func main'
+npx skills add context4ai/sourcegraph --skill sourcegraph   # Claude Code, Codex, Cursor and others
+```
+
+In Claude Code the repository is also a plugin marketplace: `/plugin install sourcegraph --marketplace context4ai/sourcegraph`.
 
 The site's **Connect** page always shows current HTTP and client examples. See [interfaces](docs/interfaces.md) for MCP, HTTP and CLI details.
 

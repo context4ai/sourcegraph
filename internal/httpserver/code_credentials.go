@@ -15,7 +15,7 @@ import (
 	"github.com/context4ai/sourcegraph/internal/identity"
 )
 
-// Called only after browser session authorization and the existing CSRF checks.
+// Called after session or personal-token authorization (and CSRF for sessions).
 func codeCredentials(w http.ResponseWriter, r *http.Request, m *codecredentials.Manager, global bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	owner := identity.UserID(r.Context())
@@ -23,7 +23,7 @@ func codeCredentials(w http.ResponseWriter, r *http.Request, m *codecredentials.
 		owner = codecredentials.Global
 	}
 	if owner == "" {
-		writeError(w, "", 403, "ACCESS_DENIED", "A personal browser session is required.")
+		writeError(w, "", 403, "ACCESS_DENIED", "A personal session or API token is required.")
 		return
 	}
 	if m == nil {

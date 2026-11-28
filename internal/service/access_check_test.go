@@ -29,7 +29,7 @@ func TestCheckAccessUsesRegistrationSourceAndLeavesNoState(t *testing.T) {
 	if got := code(s.CheckAccess(ctx, "not a repository", "")); got == "" {
 		t.Fatal("invalid name passed")
 	}
-	entries, err := os.ReadDir(refsRoot(s.Root))
+	entries, err := os.ReadDir(s.refsDir())
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("scratch directories left: %v %v", entries, err)
 	}

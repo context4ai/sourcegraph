@@ -10,13 +10,14 @@ import (
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/gitstore"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 )
 
 func (s *Service) scopeStore(repo string, scope selectedScope) (*gitstore.Store, error) {
 	if scope.version.LinkUnavailable {
 		return nil, contract.Fail("INDEX_NOT_READY", "Snapshot link manifest is unavailable.", 409)
 	}
-	g := s.Git
+	g := s.Git.AtEpoch(scope.gitEpoch)
 	var err error
 	if scope.name != "" {
 		g, err = g.ForGroup(repo, scope.name)
@@ -31,33 +32,50 @@ func (s *Service) scopeStore(repo string, scope selectedScope) (*gitstore.Store,
 }
 func (s *Service) Read(ctx context.Context, name string, q contract.ReadRequest) (file gitstore.File, err error) {
 	start := time.Now()
+	ctx = stagetime.Continue(ctx, start, "lock_wait")
 	defer func() {
-		s.metrics.Observe(name, "read", start, err != nil)
+		failed, warned := outcome(err)
+		s.metrics.Observe(name, "read", start, failed, warned)
 		s.logQuery(ctx, name, "read", start, q, err)
+		s.noteSlowRead(ctx, name, "read", start, err)
 	}()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	stagetime.Enter(ctx, "repository")
 	r, e := s.Repo(ctx, name)
 	if e != nil {
 		return file, e
 	}
+	stagetime.Enter(ctx, "select")
 	v, e := eligible(r, q.Revision)
 	if e != nil {
 		return file, e
 	}
+	e = withReadyFallbackIf(r, v, linkAware(r, v), func(at control.Version) error {
+		var e error
+		file, e = s.readAt(ctx, name, r, at, q)
+		file.ServedHead = at.Served
+		return e
+	})
+	return file, e
+}
+
+func (s *Service) readAt(ctx context.Context, name string, r control.Repository, v control.Version, q contract.ReadRequest) (gitstore.File, error) {
+	var e error
 	if r.EffectiveIndexMode() == control.IndexModeMonorepo {
 		r, e = s.contentRepository(r, v.Commit)
 		if e != nil {
-			return file, e
+			return gitstore.File{}, e
 		}
 	}
 	scope, e := readScope(r, v.Commit, q.Path)
 	if e != nil {
-		return file, e
+		return gitstore.File{}, e
 	}
+	stagetime.Enter(ctx, "scope")
 	g, e := s.scopeStore(name, scope)
 	if e != nil {
-		return file, e
+		return gitstore.File{}, e
 	}
 	return g.Read(ctx, name, v.Commit, q.Path, q.StartLine, q.EndLine)
 }
@@ -65,6 +83,12 @@ func (s *Service) Read(ctx context.Context, name string, q contract.ReadRequest)
 // readScope is shared by individual and batch reads. Once selected, a group
 // reader can be reused for its registered paths without widening its coverage.
 func readScope(r control.Repository, commit, path string) (selectedScope, error) {
+	scope, err := readScopeAt(r, commit, path)
+	scope.gitEpoch = r.GitEpoch
+	return scope, err
+}
+
+func readScopeAt(r control.Repository, commit, path string) (selectedScope, error) {
 	if r.EffectiveIndexMode() == control.IndexModeFull {
 		v, _ := r.Version(commit)
 		return selectedScope{version: v}, nil
@@ -114,7 +138,8 @@ func readScope(r control.Repository, commit, path string) (selectedScope, error)
 		return scopes[i].name < scopes[j].name
 	})
 	for _, scope := range scopes {
-		if scope.version.Generation == 0 || scope.version.LinkUnavailable {
+		// Contents suffice (content-only prepares have no index or manifest).
+		if !versionContentReady(scope.version) || scope.version.LinkUnavailable {
 			continue
 		}
 		for _, group := range r.PathGroups {
@@ -160,8 +185,20 @@ func (s *Service) List(ctx context.Context, name string, q contract.ListRequest)
 	if e != nil {
 		return gitstore.Tree{}, e
 	}
+	var listed gitstore.Tree
+	e = withReadyFallbackIf(r, v, linkAware(r, v), func(at control.Version) error {
+		var e error
+		listed, e = s.listAt(ctx, name, r, at, q)
+		listed.ServedHead = at.Served
+		return e
+	})
+	return listed, e
+}
+
+func (s *Service) listAt(ctx context.Context, name string, r control.Repository, v control.Version, q contract.ListRequest) (gitstore.Tree, error) {
+	var e error
 	if r.EffectiveIndexMode() == control.IndexModeFull {
-		return s.Git.List(ctx, name, v.Commit, q.Path, q.First, q.After)
+		return s.gitFor(r).List(ctx, name, v.Commit, q.Path, q.First, q.After)
 	}
 	r, e = s.contentRepository(r, v.Commit)
 	if e != nil {
@@ -239,6 +276,9 @@ func (s *Service) List(ctx context.Context, name string, q contract.ListRequest)
 	return out, nil
 }
 func (s *Service) Diff(ctx context.Context, name string, q contract.DiffRequest) (gitstore.Diff, error) {
+	if q.NamesOnly {
+		return s.diffMetadata(ctx, name, q)
+	}
 	out := gitstore.Diff{Changes: []gitstore.Change{}}
 	if q.Base == "" || q.Head == "" {
 		return out, contract.Fail("INVALID_REVISION", "Diff requires explicit base and head.", 400)
@@ -270,7 +310,7 @@ func (s *Service) Diff(ctx context.Context, name string, q contract.DiffRequest)
 	}
 	if r.EffectiveIndexMode() == control.IndexModeMonorepo {
 		for _, scope := range append(baseScopes, scopes...) {
-			if scope.version.Generation == 0 {
+			if !versionContentReady(scope.version) {
 				return out, contract.Fail("CONTENT_NOT_READY", "Prepare both commits for each selected group before comparing partial-clone content.", 409)
 			}
 		}
@@ -352,4 +392,12 @@ func (s *Service) Diff(ctx context.Context, name string, q contract.DiffRequest)
 	}
 	out.Changes = changes
 	return out, nil
+}
+
+// linkAware retries, besides content that is not ready, a path outside the
+// registered paths while some group's link paths at v are still unknown.
+func linkAware(r control.Repository, v control.Version) func(error) bool {
+	return func(err error) bool {
+		return notReadyHere(err) || (errorCode(err) == "PATH_NOT_REGISTERED" && unreadyGroup(r, v.Commit))
+	}
 }

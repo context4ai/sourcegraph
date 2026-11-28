@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/gitstore"
 	"github.com/context4ai/sourcegraph/internal/indexer"
 	"github.com/context4ai/sourcegraph/internal/zoektclient"
-	"os"
-	"path/filepath"
-	"sync"
-	"time"
 )
 
 // Run owns one automatic worker, one manual worker and an independent scanner.
@@ -66,6 +68,9 @@ func (s *Service) runWorker(ctx context.Context, source string) {
 			if err == nil {
 				for _, r := range rows {
 					after = r.ID
+					if !s.canWrite(r.ID) {
+						continue
+					}
 					// Finish the bounded head pipeline before moving to the next repository.
 					for count := 0; count < 9 && ctx.Err() == nil; count++ {
 						if !s.runNext(ctx, r.Name, source, s.prepare) {
@@ -132,13 +137,16 @@ func (s *Service) runNext(ctx context.Context, name, source string, prepare prep
 	var job control.Job
 	claimed := false
 	_, err := control.Mutate(ctx, s.DB, name, func(r *control.Repository) error {
+		if !s.canWrite(r.ID) {
+			return errNoScheduledWork
+		}
 		exhausted := false
 		for _, pending := range r.Jobs {
-			if pending.EffectiveSource() == source && pending.Attempt >= 3 && (pending.State == "queued" || (pending.State == "running" && !time.Now().Before(pending.LeaseUntil))) {
+			if pending.EffectiveSource() == source && pending.Attempt >= 3 && (pending.State == "queued" || (pending.State == "running" && !s.now().Before(pending.LeaseUntil))) {
 				exhausted = true
 			}
 		}
-		job, claimed = r.ClaimSource(s.boot, source, time.Now().UTC())
+		job, claimed = r.ClaimSource(s.boot, source, s.now())
 		if !claimed && !exhausted {
 			return errNoScheduledWork
 		}
@@ -172,10 +180,15 @@ func (s *Service) prepare(ctx context.Context, r control.Repository, j control.J
 		if err := s.sync(ctx, r, j); err != nil {
 			return err
 		}
+		// After sync has released the service lock.
+		if j.Group != "" {
+			s.hydrateNewHeads(ctx, r.Name, j)
+		}
 		return s.collectRepositorySnapshots(ctx, r.Name)
 	}
 	if j.Kind == "index" {
 		r = s.markStorage(r)
+		logIndexStart(r, j)
 		if v, ok := r.ScopedVersion(j.Group, j.Commit); ok && v.Generation != 0 {
 			return nil
 		}
@@ -206,33 +219,48 @@ func (s *Service) executeClaimed(parent context.Context, name string, j control.
 	s.jobCancels[j.ID] = cancel
 	s.repositoryWorkMu.Unlock()
 	defer func() { s.repositoryWorkMu.Lock(); delete(s.jobCancels, j.ID); s.repositoryWorkMu.Unlock() }()
+	defer s.trackWork(name, cancel)()
 	renewDone := make(chan struct{})
 	go func() {
 		defer close(renewDone)
 		s.keepLease(ctx, cancel, name, j)
 	}()
 
+	// timedOut: the job's own time budget ran out. A deadline of some inner
+	// call (database, HTTP) is a failure of that call, not a job timeout.
+	timedOut := false
+	peak := &gitstore.Peak{}
 	r, e := s.DB.Get(ctx, name)
 	if e == nil {
-		if _, e = r.Owned(j, time.Now().UTC()); e == nil {
+		if _, e = r.Owned(j, s.now()); e == nil && j.TakeoverFrom != "" && s.authority != nil {
+			// The previous writer may still be running: write elsewhere.
+			if e = s.isolateGit(ctx, name, j); e == nil {
+				r, e = s.DB.Get(ctx, name)
+			}
+		}
+		if e == nil {
 			// Resolve inheritance once. Every Git stage of this job uses this snapshot.
 			r.GitTimeoutMinutes = s.gitTimeoutMinutes(r)
-			work, stop := context.WithTimeout(ctx, gitJobBudget(r.GitTimeoutMinutes, j.Kind))
+			// Each Git command of the job may take as long as the repository's
+			// Git timeout; queries keep their short per-command limit.
+			work, stop := context.WithTimeout(gitstore.WithPeak(jobGitContext(withGitEpoch(ctx, r.GitEpoch), r.GitTimeoutMinutes), peak), gitJobBudget(r.GitTimeoutMinutes, j.Kind))
 			e = prepare(work, r, j)
 			if work.Err() != nil {
 				e = work.Err()
+				timedOut = errors.Is(e, context.DeadlineExceeded)
 			}
 			stop()
 		}
 	}
 	if ctx.Err() != nil {
 		e = ctx.Err()
+		timedOut = timedOut || errors.Is(e, context.DeadlineExceeded)
 	}
 	defer func() { cancel(); <-renewDone }()
-	if parent.Err() != nil {
+	if s.interruptedByCoordination(name) || parent.Err() != nil {
 		release, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
-		_, _ = control.Mutate(release, s.DB, name, func(r *control.Repository) error { return r.Release(j, time.Now().UTC()) })
+		_, _ = control.Mutate(release, s.DB, name, func(r *control.Repository) error { return r.Release(j, s.now()) })
 		return
 	}
 	finish, stop := context.WithTimeout(context.Background(), 25*time.Second)
@@ -245,8 +273,11 @@ func (s *Service) executeClaimed(parent context.Context, name string, j control.
 			// Persist only the structured public code, never transport errors,
 			// repository output or credential-bearing diagnostic text.
 			code = problem.Code
-		} else if errors.Is(e, context.DeadlineExceeded) {
+		} else if timedOut {
 			code = "PREPARATION_TIMEOUT"
+		}
+		if code == "PREPARATION_FAILED" || code == "PREPARATION_TIMEOUT" {
+			logPreparationCause(name, j, e)
 		}
 	}
 	var completed control.Job
@@ -258,13 +289,14 @@ func (s *Service) executeClaimed(parent context.Context, name string, j control.
 					return errCompletionRecorded
 				}
 			}
-			now := time.Now().UTC()
+			now := s.now()
 			if err := r.Complete(j, code, now); err != nil {
 				return err
 			}
-			for _, terminal := range r.Jobs {
-				if terminal.ID == j.ID {
-					completed = terminal
+			for i := range r.Jobs {
+				if r.Jobs[i].ID == j.ID {
+					r.Jobs[i].PeakMemoryBytes = peak.Bytes()
+					completed = r.Jobs[i]
 					break
 				}
 			}
@@ -291,7 +323,7 @@ func (s *Service) executeClaimed(parent context.Context, name string, j control.
 	}
 }
 func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job) error {
-	git, _, err := s.groupGit(r, j.Group)
+	git, _, err := s.groupGit(ctx, r, j.Group)
 	if err != nil {
 		return err
 	}
@@ -306,6 +338,14 @@ func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job)
 		return err
 	}
 	r.GitTimeoutMinutes = timeout
+	// The first fetch of a repository is a full clone: a heavy operation.
+	if st := r.Scope(j.Group); st.ObservedAt.IsZero() && len(st.Versions) == 0 {
+		release, err := s.heavyGit(ctx, "first clone "+r.Name)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	var defaultBranch string
 	e := s.withGitCredential(ctx, r, func(token string) error {
 		var err error
@@ -353,12 +393,17 @@ func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, e = control.Mutate(ctx, s.DB, r.Name, func(v *control.Repository) error {
-		owned, e := v.Owned(j, time.Now().UTC())
+	_, e = s.mutateReleasing(ctx, r.Name, func(v *control.Repository) error {
+		owned, e := v.Owned(j, s.now())
 		if e != nil {
 			return e
 		}
 		owned.NoChanges = v.StorageID == s.storageID() && v.SyncUnchanged(j.Group, heads)
+		sameStorage := v.StorageID == s.storageID()
+		if !sameStorage {
+			// Indexes of another storage directory cannot answer anything.
+			v.ReadyHeads = nil
+		}
 		if v.StorageID != s.storageID() {
 			// The first synchronized scope in a new storage directory invalidates
 			// every old scope so remaining groups cannot advertise stale shards.
@@ -366,6 +411,11 @@ func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job)
 		}
 		v.StorageID = s.storageID()
 		v.DefaultBranch = defaultBranch
+		// Remember fully indexed heads before they move, so branch requests
+		// keep an answer while the new heads are indexed.
+		if sameStorage {
+			noteReadyHeads(v)
+		}
 		state := v.Scope(j.Group)
 		state.ObservedAt = time.Now().UTC()
 		state.Heads = heads
@@ -382,7 +432,7 @@ func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job)
 		}
 		previous := state.Versions
 		state.Versions = retainedSnapshots(*v, versions, heads, time.Now().UTC())
-		protected := protectedCommits(*v)
+		protected := indexProtected(*v, time.Now().UTC())
 		for _, sha := range heads {
 			protected[sha] = true
 		}
@@ -390,16 +440,115 @@ func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job)
 		if state.Versions, room = trimSnapshots(state.Versions, protected, snapshotLimit); !room {
 			return contract.Fail("SNAPSHOT_LIMIT", "Protected snapshots (branch heads, pinned snapshots and active jobs) fill this path group; remove pins you no longer need.", 409)
 		}
-		if removesVersions(previous, state.Versions) {
-			if err := s.invalidateRetention(*v, j.Group); err != nil {
-				return err
-			}
-		}
+		// Versions leaving by retention are collected by the daily Git rewrite;
+		// no immediate rewrite is forced (see RetainSnapshots).
+		_ = previous
 		v.SetScope(j.Group, state)
+		// The new heads may already be indexed (prepared earlier, or moved back),
+		// and removed branches need no fallback.
+		if sameStorage {
+			noteReadyHeads(v)
+		}
 		return nil
 	})
 	return e
 }
+
+// Light hydration limits: a monorepo group's new head is made local without
+// an index when it differs this little from a version whose contents are.
+const (
+	lightHydrateFiles = 1000
+)
+
+// hydrateNewHeads downloads only the files a new head of the job's group
+// changed relative to its latest local version, and records the head's
+// contents as local: searches of it are then answered from Git (hybrid or
+// scan) while the index is built later or not at all. Failures only log:
+// indexing hydrates the head as before.
+func (s *Service) hydrateNewHeads(ctx context.Context, name string, j control.Job) {
+	r, err := s.DB.Get(ctx, name)
+	if err != nil || r.EffectiveIndexMode() != control.IndexModeMonorepo {
+		return
+	}
+	git, paths, err := s.groupGit(ctx, r, j.Group)
+	if err != nil || len(paths) == 0 {
+		return
+	}
+	state := r.Scope(j.Group)
+	var base control.Version
+	for _, v := range state.Versions {
+		if (v.ContentReady || v.Generation != 0) && versionStamp(v).After(versionStamp(base)) {
+			base = v
+		}
+	}
+	if base.Commit == "" {
+		return
+	}
+	for _, head := range state.Heads {
+		v, ok := r.ScopedVersion(j.Group, head)
+		if !ok || v.ContentReady || v.Generation != 0 {
+			continue
+		}
+		started := time.Now()
+		changes, err := git.DiffTree(ctx, name, base.Commit, head, paths, lightHydrateFiles)
+		if err != nil {
+			slog.Info("light_hydrate_skipped", "repo", name, "group", j.Group, "commit", head, "reason", errorCode(err))
+			continue
+		}
+		var entries []gitstore.Entry
+		for _, c := range changes {
+			switch c.NewMode {
+			case "100644", "100755":
+				entries = append(entries, gitstore.Entry{Path: c.Path, Kind: "file", BlobOID: c.NewOID})
+			case "120000":
+				entries = append(entries, gitstore.Entry{Path: c.Path, Kind: "symlink", BlobOID: c.NewOID})
+			}
+		}
+		if len(entries) > 0 {
+			err = s.withGitCredential(ctx, r, func(token string) error {
+				return git.HydrateEntries(ctx, name, head, entries, s.fetchOptions(r, token))
+			})
+			if err != nil {
+				slog.Info("light_hydrate_skipped", "repo", name, "group", j.Group, "commit", head, "reason", errorCode(err))
+				continue
+			}
+		}
+		marked := control.Job{ID: j.ID, Owner: j.Owner, Fence: j.Fence, PolicyRevision: j.PolicyRevision, Group: j.Group, Commit: head}
+		if err = s.markContentReady(ctx, name, marked); err != nil {
+			continue
+		}
+		slog.Info("light_hydrate", "repo", name, "group", j.Group, "commit", head, "base", base.Commit, "files", len(entries), "duration_ms", time.Since(started).Milliseconds())
+	}
+}
+
+// groupGitWithBudget selects the group's Git (see groupGit) and makes room
+// in the repository's budget for reserve bytes beyond what it holds. Call it
+// before any Git or index I/O of the job.
+func (s *Service) groupGitWithBudget(ctx context.Context, r control.Repository, group string, reserve int64) (*gitstore.Store, []string, error) {
+	git, paths, e := s.groupGit(ctx, r, group)
+	if e != nil {
+		return nil, nil, e
+	}
+	if e = s.ensureRepositoryBudget(ctx, r.Name, reserve); e != nil {
+		return nil, nil, e
+	}
+	return git, paths, nil
+}
+
+// hydrate downloads a path group's contents at j.Commit and records them as
+// local (ContentReady); a full-mode repository (no paths) has nothing to do.
+func (s *Service) hydrate(ctx context.Context, r control.Repository, j control.Job, git *gitstore.Store, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if e := s.withGitCredential(ctx, r, func(token string) error {
+		return git.HydratePaths(ctx, r.Name, j.Commit, paths, s.fetchOptions(r, token))
+	}); e != nil {
+		return e
+	}
+	return s.markContentReady(ctx, r.Name, j)
+}
+
 func (s *Service) build(ctx context.Context, r control.Repository, j control.Job) error {
 	current := s.markStorage(r)
 	if current.StorageMissing {
@@ -408,21 +557,14 @@ func (s *Service) build(ctx context.Context, r control.Repository, j control.Job
 	if _, ok := current.ScopedVersion(j.Group, j.Commit); !ok {
 		return contract.Fail("REVISION_NOT_ELIGIBLE", "Commit is outside the current path group policy.", 404)
 	}
-	git, paths, e := s.groupGit(r, j.Group)
+	// Safe point: no Git or index I/O for this job has started yet.
+	git, paths, e := s.groupGitWithBudget(ctx, r, j.Group, s.indexReserve(ctx, r, j.Group))
 	if e != nil {
 		return e
 	}
-	// Safe point: no Git or index I/O for this job has started yet.
-	if e = s.ensureRepositoryBudget(ctx, r.Name, s.indexReserve(ctx, r, j.Group)); e != nil {
-		return e
-	}
 	started := time.Now()
-	if len(paths) > 0 {
-		if e = s.withGitCredential(ctx, r, func(token string) error {
-			return git.HydratePaths(ctx, r.Name, j.Commit, paths, s.fetchOptions(r, token))
-		}); e != nil {
-			return e
-		}
+	if e = s.hydrate(ctx, r, j, git, paths); e != nil {
+		return e
 	}
 	id, e := s.DB.NextGeneration(ctx)
 	if e != nil {
@@ -430,16 +572,18 @@ func (s *Service) build(ctx context.Context, r control.Repository, j control.Job
 	}
 	target := zoektclient.Target{Repo: r.Name, Commit: j.Commit, RepositoryID: id, Group: j.Group}
 	var a indexer.Artifact
-	opts := indexer.Options{CheckStorage: func(stage string) error { return s.checkRepositoryBudget(ctx, r, stage) }, SkipGenerated: !r.IndexGenerated, NoFollowLinks: r.IndexSymlinks != nil && !*r.IndexSymlinks}
+	opts := indexer.Options{GitEpoch: r.GitEpoch, CheckStorage: func(stage string) error { return s.checkRepositoryBudget(ctx, r, stage) }, SkipGenerated: !r.IndexGenerated, NoFollowLinks: r.IndexSymlinks != nil && !*r.IndexSymlinks}
 	if len(paths) > 0 && !opts.NoFollowLinks {
 		guard, err := git.ObjectGrowthGuard(r.Name, 256<<20)
 		if err != nil {
 			return err
 		}
+		// One budget check for the whole build: each link hydration would
+		// otherwise measure the repository again.
+		budgetGuard := s.fetchGrowthCheck(r)
 		opts.Hydrate = git.BudgetLinkHydrator(ctx, r.Name, j.Commit, func(entries []gitstore.Entry) error {
 			return s.withGitCredential(ctx, r, func(token string) error {
 				o := s.fetchOptions(r, token)
-				budgetGuard := o.CheckGrowth
 				o.CheckGrowth = func() error {
 					if err := guard(); err != nil {
 						return err
@@ -461,6 +605,7 @@ func (s *Service) build(ctx context.Context, r control.Repository, j control.Job
 	published := false
 	defer func() {
 		if !published {
+			s.retireGeneration(id)
 			for _, name := range a.Shards {
 				_ = os.Remove(filepath.Join(s.Root, "index", name))
 			}
@@ -487,7 +632,7 @@ func (s *Service) build(ctx context.Context, r control.Repository, j control.Job
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, e = control.Mutate(ctx, s.DB, r.Name, func(v *control.Repository) error {
-		if _, e := v.Owned(j, time.Now().UTC()); e != nil {
+		if _, e := v.Owned(j, s.now()); e != nil {
 			return e
 		}
 		state := v.Scope(j.Group)
@@ -497,9 +642,11 @@ func (s *Service) build(ctx context.Context, r control.Repository, j control.Job
 				state.Versions[i].LinkFormat = 1
 				state.Versions[i].Files = a.Documents
 				state.Versions[i].Shards = len(a.Shards)
+				state.Versions[i].IndexedAt = time.Now().UTC()
 				state.LastIndexedAt = time.Now().UTC()
 				state.LastIndexDurationSeconds = time.Since(started).Seconds()
 				v.SetScope(j.Group, state)
+				noteReadyHeads(v)
 				return nil
 			}
 		}
@@ -509,14 +656,41 @@ func (s *Service) build(ctx context.Context, r control.Repository, j control.Job
 	return e
 }
 
-func (s *Service) groupGit(r control.Repository, group string) (*gitstore.Store, []string, error) {
+// markContentReady records that a group's contents at the job's commit are
+// local: unindexed search may read them while the index is still building.
+func (s *Service) markContentReady(ctx context.Context, name string, j control.Job) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, e := control.Mutate(ctx, s.DB, name, func(v *control.Repository) error {
+		if _, e := v.Owned(j, s.now()); e != nil {
+			return e
+		}
+		state := v.Scope(j.Group)
+		for i := range state.Versions {
+			if state.Versions[i].Commit == j.Commit {
+				state.Versions[i].ContentReady = true
+				v.SetScope(j.Group, state)
+				return nil
+			}
+		}
+		return errors.New("commit no longer eligible")
+	})
+	return e
+}
+
+func (s *Service) groupGit(ctx context.Context, r control.Repository, group string) (*gitstore.Store, []string, error) {
+	// Every Git write selects its directory here: a writer pinned to another
+	// generation (taken over meanwhile) must not reach the new one.
+	if err := gitEpochChanged(ctx, r); err != nil {
+		return nil, nil, err
+	}
 	paths, ok := r.GroupPaths(group)
 	if !ok {
 		return nil, nil, contract.Fail("INVALID_PATH_GROUP", "Choose a registered path group.", 400)
 	}
 	if group == "" {
-		return s.Git, nil, nil
+		return s.gitFor(r), nil, nil
 	}
-	store, err := s.Git.ForGroup(r.Name, group)
+	store, err := s.gitFor(r).ForGroup(r.Name, group)
 	return store, paths, err
 }

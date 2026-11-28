@@ -2,10 +2,11 @@ package sso
 
 import (
 	"context"
-	"github.com/context4ai/sourcegraph/internal/secretstore"
-	"github.com/context4ai/sourcegraph/internal/sqlstore"
 	"path/filepath"
 	"testing"
+
+	"github.com/context4ai/sourcegraph/internal/secretstore"
+	"github.com/context4ai/sourcegraph/internal/sqlstore"
 )
 
 func TestOAuthCredentialsPersistWithoutEnvironment(t *testing.T) {

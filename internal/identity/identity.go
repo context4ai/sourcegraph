@@ -47,6 +47,12 @@ type adminKey struct{}
 func WithAdmin(ctx context.Context) context.Context {
 	return context.WithValue(ctx, adminKey{}, true)
 }
+
+// WithoutAdmin removes the administrator markers (WithAdmin and
+// WithTokenOwnerAdmin), for an identity rebuilt from a fresh lookup.
+func WithoutAdmin(ctx context.Context) context.Context {
+	return context.WithValue(context.WithValue(ctx, adminKey{}, false), ownerAdminKey{}, false)
+}
 func IsAdmin(ctx context.Context) bool {
 	value, _ := ctx.Value(adminKey{}).(bool)
 	return value
@@ -58,6 +64,9 @@ func IsAdmin(ctx context.Context) bool {
 // anonymous, a session or a personal token by the time it reaches the service,
 // so an empty actor never comes from a caller.
 func ReadsAllRepositories(ctx context.Context) bool {
+	if sc, ok := TokenScope(ctx); ok && sc.Restricts() {
+		return false
+	}
 	if IsAdmin(ctx) {
 		return true
 	}
@@ -68,12 +77,58 @@ func ReadsAllRepositories(ctx context.Context) bool {
 type ownerAdminKey struct{}
 
 // WithTokenOwnerAdmin records that a personal token's owner is currently an
-// administrator. It only widens index preparation of repositories the token can
-// see, never repository visibility or site management.
+// administrator. A token acts as its owner, so such a token is also marked with
+// WithAdmin and administers the site like the owner's session; this marker lets
+// checks tell a token-held admin right from a browser session.
 func WithTokenOwnerAdmin(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ownerAdminKey{}, true)
 }
 func TokenOwnerAdmin(ctx context.Context) bool {
 	value, _ := ctx.Value(ownerAdminKey{}).(bool)
 	return value
+}
+
+type scopeKey struct{}
+
+// Scope narrows what a personal token can list, read and manage, after its
+// owner's own visibility. The zero value (all tags, public included) does not
+// narrow anything, which is how tokens created before scopes behave.
+type Scope struct {
+	// Tags: empty means every repository; otherwise only repositories carrying
+	// at least one of them (compared without case).
+	Tags []string
+	// ExcludePublic drops public repositories.
+	ExcludePublic bool
+}
+
+// Restricts reports whether the scope narrows anything.
+func (s Scope) Restricts() bool { return len(s.Tags) > 0 || s.ExcludePublic }
+
+// Allows reports whether a repository with this visibility and these tags is in scope.
+func (s Scope) Allows(public bool, tags []string) bool {
+	if s.ExcludePublic && public {
+		return false
+	}
+	if len(s.Tags) == 0 {
+		return true
+	}
+	for _, want := range s.Tags {
+		for _, have := range tags {
+			if strings.EqualFold(want, have) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// WithScope records the scope of the personal token that authenticated the request.
+func WithScope(ctx context.Context, s Scope) context.Context {
+	return context.WithValue(ctx, scopeKey{}, s)
+}
+
+// TokenScope returns the request's token scope, if a personal token carries one.
+func TokenScope(ctx context.Context) (Scope, bool) {
+	s, ok := ctx.Value(scopeKey{}).(Scope)
+	return s, ok
 }

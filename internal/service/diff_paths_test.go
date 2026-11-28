@@ -2,12 +2,13 @@ package service
 
 import (
 	"context"
-	"github.com/context4ai/sourcegraph/internal/contract"
-	"github.com/context4ai/sourcegraph/internal/control"
-	"github.com/context4ai/sourcegraph/internal/gitstore"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/gitstore"
 )
 
 func TestDiffPathsDistinguishAbsentUnchangedAndAdded(t *testing.T) {

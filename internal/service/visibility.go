@@ -1,22 +1,32 @@
 package service
 
 import (
+	"strings"
+
 	"context"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/identity"
 )
 
-// visible reports whether the caller may list, search and read r. Repositories
-// registered before per-repository visibility have no public_read and stay
-// public. A private repository is visible to its creator and managers, site
-// administrators and the deployment credential; a personal token reads as its
-// owner, so an administrator's token sees only what the owner created or manages.
+// visible reports whether the caller may list, search and read r. A public
+// repository (public_read true or unset) is visible to
+// everyone. A non-public one
+// is visible to every signed-in user and every valid personal token, plus the
+// deployment credential; anonymous callers never see it. Managing a
+// repository is a separate permission (managers and site administrators).
+//
+// A personal token's scope (tags, public repositories) narrows this further,
+// also for administrators' tokens.
 func visible(ctx context.Context, r control.Repository) bool {
+	if sc, ok := identity.TokenScope(ctx); ok && !sc.Allows(r.AllowsAnonymous(), r.Tags) {
+		return false
+	}
 	if r.AllowsAnonymous() || identity.ReadsAllRepositories(ctx) {
 		return true
 	}
-	user := identity.UserID(ctx)
-	return user != "" && !identity.IsAnonymous(ctx) && (r.CreatorID == user || r.IsManager(user))
+	return identity.UserID(ctx) != "" && !identity.IsAnonymous(ctx)
 }
 
 // Fill a visible page, rather than making hidden rows truncate pagination.
@@ -52,8 +62,22 @@ func (s *Service) catalogRows(ctx context.Context, after string) ([]control.Repo
 // see, nor whether a guessed name is registered. Callers that do not read every
 // repository keep only rows of registered repositories they can see, plus the
 // "_overflow" aggregate; anonymous callers get no per-repository rows.
-func (s *Service) StatisticsFor(ctx context.Context) any {
+func (s *Service) StatisticsFor(ctx context.Context) any { return s.StatisticsWindowFor(ctx, 0) }
+
+// StatisticsWindowFor returns statistics of all instances over the last
+// `minutes` (15 minutes to 31 days) from the shared store; 0, or an
+// unavailable store, returns this process's own 24-hour minute buckets.
+func (s *Service) StatisticsWindowFor(ctx context.Context, minutes int) any {
 	result := s.Statistics().(map[string]any)
+	result["granularity_seconds"] = 60
+	if minutes > 0 {
+		if buckets, step, ok := s.sharedBuckets(ctx, minutes); ok {
+			result["buckets"] = buckets
+			result["granularity_seconds"] = step
+			result["window_minutes"] = minutes
+			result["scope"] = "all instances search/read/read_many and remote reads (diff_metadata/blob/blobs/scope_availability/directories); minute buckets up to 24 hours, hour buckets beyond; P95 is a histogram upper bound"
+		}
+	}
 	if identity.ReadsAllRepositories(ctx) {
 		return result
 	}
@@ -88,4 +112,37 @@ func (s *Service) visibleNames(ctx context.Context) map[string]bool {
 		return map[string]bool{}
 	}
 	return names
+}
+
+// hidden explains why a registered repository is not visible to the caller.
+func (s *Service) hidden(ctx context.Context, r control.Repository) error {
+	base := strings.TrimSuffix(siteURL(ctx), "/")
+	if sc, ok := identity.TokenScope(ctx); ok && !sc.Allows(r.AllowsAnonymous(), r.Tags) {
+		return contract.OutsideTokenScope(r.Name, base+"/user-settings#tokens")
+	}
+	managers := r.EffectiveManagers()
+	if len(managers) > maxNamedManagers {
+		managers = managers[:maxNamedManagers]
+	}
+	var names []string
+	if s.ManagerNames != nil && len(managers) > 0 {
+		names = s.ManagerNames(ctx, managers)
+	}
+	return contract.SignInRequired(r.Name, base+"/connect", names)
+}
+
+// maxNamedManagers bounds the managers named to a caller who cannot see a repository.
+const maxNamedManagers = 5
+
+type siteURLKey struct{}
+
+// WithSiteURL records the external address of the site the request came in
+// on (origin plus base path), for links in messages.
+func WithSiteURL(ctx context.Context, url string) context.Context {
+	return context.WithValue(ctx, siteURLKey{}, url)
+}
+
+func siteURL(ctx context.Context) string {
+	url, _ := ctx.Value(siteURLKey{}).(string)
+	return url
 }

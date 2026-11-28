@@ -25,6 +25,8 @@
   }
   const SYNC_INTERVAL_MINUTES = Object.freeze([1,3,5,10,30,60,180,360,720,1440]);
   const DEFAULT_SYNC_INTERVAL_MINUTES = 180;
+  // Repository storage budget when none is set (matches the service, 1 TiB).
+  const DEFAULT_STORAGE_BYTES = 1099511627776;
   function syncInterval(value) {
     const minutes = Number(value);
     if (!['number','string'].includes(typeof value) || !SYNC_INTERVAL_MINUTES.includes(minutes)) throw new Error('同步间隔无效 / Invalid sync interval');
@@ -34,8 +36,15 @@
     const value = minutes < 60 ? minutes : minutes / 60;
     return root.App.t(value + (minutes < 60 ? ' 分钟' : ' 小时'), value + (minutes < 60 ? (value === 1 ? ' minute' : ' minutes') : (value === 1 ? ' hour' : ' hours')));
   }
-  function syncIntervalOptions(selected) {
-    return SYNC_INTERVAL_MINUTES.map(minutes => '<option value="' + minutes + '"' + (minutes === Number(selected) ? ' selected' : '') + '>' + syncIntervalLabel(minutes) + '</option>').join('');
+  // Below 30 minutes is for site administrators; others keep seeing a shorter
+  // interval a repository already has, but cannot pick one.
+  const MIN_USER_SYNC_INTERVAL_MINUTES = 30;
+  // The last option, "manual", turns automatic updates off (manual_updates).
+  function syncIntervalOptions(selected, admin = true, current = 0) {
+    return syncIntervalChoices(selected, admin, current) + '<option value="manual"' + (selected === 'manual' ? ' selected' : '') + '>' + root.App.t('不更新（仅手动）', 'Not updated (manual only)') + '</option>';
+  }
+  function syncIntervalChoices(selected, admin, current) {
+    return SYNC_INTERVAL_MINUTES.filter(minutes => admin || minutes >= MIN_USER_SYNC_INTERVAL_MINUTES || minutes === Number(current)).map(minutes => '<option value="' + minutes + '"' + (minutes === Number(selected) ? ' selected' : '') + '>' + syncIntervalLabel(minutes) + (!admin && minutes < MIN_USER_SYNC_INTERVAL_MINUTES ? root.App.t('（当前，仅管理员可设置）', ' (current; administrators only)') : '') + '</option>').join('');
   }
   function gitTimeout(value, inherit = true) {
     const minutes = Number(value);
@@ -92,13 +101,13 @@
     if (r.deleted) return 'deleted'; if (!r.enabled) return 'disabled';
     if(r.storage_missing)return 'missing';
     if ((r.jobs || []).some(active)) return 'preparing';
-    const last = root.App.Repo.currentJobs(r)[0]; if (last && last.state === 'failed') return 'failed';
+    const last = root.App.Repo.currentJobs(r)[0]; if (last && last.state === 'failed') return root.API && root.API.isAccess(last.error) ? 'blocked' : 'failed';
     if ((r.published_index_count || 0) > 0 || (r.versions || []).some(v => typeof v.indexed === 'boolean' ? v.indexed : v.shards > 0)) return 'published';
     return 'unprepared';
   }
   function status(code) {
-    const A = root.App, labels = {missing:['本地材料缺失，需重新同步','Local data missing; sync required'],deleted:['已标记删除','Marked for deletion'],disabled:['已停用','Disabled'],preparing:['准备中','Preparing'],failed:['失败','Failed'],published:['索引已发布','Index published'],unprepared:['尚未发布索引','No published index'],queued:['排队中','Queued'],running:['运行中','Running'],succeeded:['已完成','Succeeded'],cancelled:['已取消','Cancelled'],canceled:['已取消','Cancelled']};
-    const label = labels[code] || [code,code], color = ['running','queued','preparing'].includes(code) ? 'bg-live dot-live' : code === 'failed' ? 'bg-danger' : 'bg-ink/50';
+    const A = root.App, labels = {missing:['本地材料缺失，需重新同步','Local data missing; sync required'],deleted:['已标记删除','Marked for deletion'],disabled:['已停用','Disabled'],preparing:['准备中','Preparing'],failed:['失败','Failed'],blocked:['无法访问仓库','No repository access'],published:['索引已发布','Index published'],unprepared:['尚未发布索引','No published index'],queued:['排队中','Queued'],running:['运行中','Running'],succeeded:['已完成','Succeeded'],cancelled:['已取消','Cancelled'],canceled:['已取消','Cancelled']};
+    const label = labels[code] || [code,code], color = ['running','queued','preparing'].includes(code) ? 'bg-live dot-live' : code === 'failed' ? 'bg-danger' : code === 'blocked' ? 'bg-warn' : 'bg-ink/50';
     return '<span class="inline-flex items-center gap-1.5 text-[13px]"><span class="dot ' + color + '"></span>' + A.esc(A.t(...label)) + '</span>';
   }
   function error(e) { return [e.code, e.message, e.requestId && 'request: ' + e.requestId].filter(Boolean).join(' · '); }
@@ -117,15 +126,15 @@
     const end = Math.floor(Date.parse(data.sampled_at) / 60000) * 60;
     const start = end - (minutes - 1) * 60;
     const buckets = (data.buckets || []).filter(b => b.minute_unix >= start && b.minute_unix <= end).sort((a,b) => a.minute_unix - b.minute_unix);
-    let requests=0, errors=0, total=0, max=0;
+    let requests=0, errors=0, warnings=0, total=0, max=0;
     const bounds=data.latency_bounds_ms || [], histogram=Array(bounds.length+1).fill(0);
-    const series = buckets.map(b => { let req=0, err=0, ms=0, peak=0; const ops={}; Object.entries(b.by_operation || {}).forEach(([op,m]) => { ops[op]=(ops[op]||0)+(m.requests||0); if (Array.isArray(m.latency_buckets) && m.latency_buckets.length === histogram.length) m.latency_buckets.forEach((n,i)=>{histogram[i]+=n;}); req += m.requests || 0; err += m.errors || 0; ms += m.total_ms || 0; peak = Math.max(peak,m.max_ms || 0); }); total+=ms; max=Math.max(max,peak); requests+=req; errors+=err; return {minute:b.minute_unix,requests:req,errors:err,average:req?ms/req:null,max:req?peak:null,ops}; });
+    const series = buckets.map(b => { let req=0, err=0, warn=0, ms=0, peak=0; const ops={}; Object.entries(b.by_operation || {}).forEach(([op,m]) => { ops[op]=(ops[op]||0)+(m.requests||0); if (Array.isArray(m.latency_buckets) && m.latency_buckets.length === histogram.length) m.latency_buckets.forEach((n,i)=>{histogram[i]+=n;}); req += m.requests || 0; err += m.errors || 0; warn += m.warnings || 0; ms += m.total_ms || 0; peak = Math.max(peak,m.max_ms || 0); }); total+=ms; max=Math.max(max,peak); requests+=req; errors+=err; warnings+=warn; return {minute:b.minute_unix,requests:req,errors:err,warnings:warn,average:req?ms/req:null,max:req?peak:null,ops}; });
     let p95=null, p95Overflow=false;
     const sampled=histogram.reduce((a,b)=>a+b,0);
     if (requests && bounds.length && sampled===requests) {
       let count=0;for(let i=0;i<histogram.length;i++){count+=histogram[i];if(count>=Math.ceil(sampled*.95)){p95=i<bounds.length?bounds[i]:bounds[bounds.length-1];p95Overflow=i>=bounds.length;break;}}
     }
-    return {requests,errors,p95,p95Overflow,qps:requests/(minutes*60),average:requests ? total/requests : null,max:requests ? max:null,rate:requests ? errors/requests*100:null,series,start,end};
+    return {requests,errors,warnings,p95,p95Overflow,qps:requests/(minutes*60),average:requests ? total/requests : null,max:requests ? max:null,rate:requests ? errors/requests*100:null,series,start,end};
   }
   // No requests while hidden; one request at a time; back off on failures; stop after a bounded visit.
   function poll(load, interval=15000, max=80) {
@@ -140,6 +149,6 @@
     root.addEventListener('pagehide',()=>{stopped=true;clearTimeout(timer);});
     return {refresh, restart:()=>{count=0;stopped=false;refresh();}};
   }
-  root.Management = {gitTimeout,gitTimeoutLabel,gitTimeoutOptions,active,orderedJobs,time,validTime,bytes,repositoryName,splitBranches,branches,policy,SYNC_INTERVAL_MINUTES,DEFAULT_SYNC_INTERVAL_MINUTES,DEFAULT_PATH_GROUP,syncInterval,syncIntervalLabel,syncIntervalOptions,directoryPath,pathGroups,groupPathRows,indexModeLabel,indexTiming,jobReceipts,state,status,error,manage,operationKeys,aggregate,poll};
+  root.Management = {gitTimeout,gitTimeoutLabel,gitTimeoutOptions,active,orderedJobs,time,validTime,bytes,repositoryName,splitBranches,branches,policy,SYNC_INTERVAL_MINUTES,DEFAULT_STORAGE_BYTES,DEFAULT_SYNC_INTERVAL_MINUTES,DEFAULT_PATH_GROUP,syncInterval,syncIntervalLabel,syncIntervalOptions,directoryPath,pathGroups,groupPathRows,indexModeLabel,indexTiming,jobReceipts,state,status,error,manage,operationKeys,aggregate,poll};
   if (typeof module !== 'undefined') module.exports = root.Management;
 })(typeof window === 'undefined' ? globalThis : window);

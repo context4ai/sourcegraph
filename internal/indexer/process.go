@@ -75,16 +75,9 @@ func indexWorker(input io.Reader) error {
 	return builder.Finish()
 }
 
-func freeSpace(root string, min uint64) error {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(root, &stat); err != nil {
-		return err
-	}
-	if uint64(stat.Bavail)*uint64(stat.Bsize) < min {
-		return fmt.Errorf("insufficient index storage")
-	}
-	return nil
-}
+// freeSpace applies the same check as Git writes, including the configured
+// storage allocation.
+func freeSpace(root string, min uint64) error { return gitstore.CheckFreeAt(root, min) }
 
 // superviseIndex monitors the entire child lifetime, including Finish/shard writes.
 // Cancellation kills the process group and Wait reaps it before the stage is removed.
@@ -132,6 +125,7 @@ func superviseIndex(ctx context.Context, command *exec.Cmd, check func() error, 
 	}
 	stdin.Close()
 	waitErr := command.Wait()
+	gitstore.NotePeak(ctx, command.ProcessState)
 	close(done)
 	<-monitorDone
 	if cause := context.Cause(ctx); cause != nil {

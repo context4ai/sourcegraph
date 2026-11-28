@@ -10,11 +10,18 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/gitstore"
 )
 
 type Metric struct {
-	Requests int64     `json:"requests" bson:"requests"`
-	Errors   int64     `json:"errors" bson:"errors"`
+	Requests int64 `json:"requests" bson:"requests"`
+	Errors   int64 `json:"errors" bson:"errors"`
+	// Warnings are requests refused for what the caller asked (see
+	// contract.IsWarning); they are not errors and do not count toward the
+	// error rate.
+	Warnings int64     `json:"warnings,omitempty" bson:"warnings,omitempty"`
 	TotalMS  int64     `json:"total_ms" bson:"total_ms"`
 	MaxMS    int64     `json:"max_ms" bson:"max_ms"`
 	Latency  [17]int64 `json:"latency_buckets" bson:"latency_buckets"`
@@ -28,12 +35,19 @@ type Bucket struct {
 	Minute      int64             `json:"minute_unix" bson:"minute_unix"`
 	ByOperation map[string]Metric `json:"by_operation" bson:"by_operation"`
 	ByRepo      map[string]Metric `json:"by_repo" bson:"by_repo"`
+	// ByRevision splits searches by how the revision was named and answered:
+	// "<operation>/branch" or "<operation>/sha" (operation search or
+	// search_unindexed).
+	ByRevision map[string]Metric `json:"by_revision,omitempty" bson:"by_revision,omitempty"`
 }
 type observation struct {
 	repo, op string
+	// revision is "branch" or "sha" for searches, empty otherwise.
+	revision string
 	finished time.Time
 	elapsed  time.Duration
 	failed   bool
+	warned   bool
 }
 
 type Metrics struct {
@@ -61,12 +75,35 @@ type statisticsSnapshot struct {
 func copyBuckets(in []Bucket) []Bucket {
 	out := make([]Bucket, len(in))
 	for i, b := range in {
-		out[i] = Bucket{Minute: b.Minute, ByOperation: maps.Clone(b.ByOperation), ByRepo: maps.Clone(b.ByRepo)}
+		out[i] = Bucket{Minute: b.Minute, ByOperation: maps.Clone(b.ByOperation), ByRepo: maps.Clone(b.ByRepo), ByRevision: maps.Clone(b.ByRevision)}
 	}
 	return out
 }
 
-func (m *Metrics) Observe(repo, op string, start time.Time, failed bool) {
+// outcome splits a query result into a service error or a caller-side warning.
+// A request the caller abandoned stays an error: callers give up when the
+// service is slow, so counting cancellations keeps a stall in the error rate.
+func outcome(err error) (failed, warned bool) {
+	if contract.IsWarning(err) {
+		return false, true
+	}
+	return err != nil, false
+}
+
+// ObserveSearch is Observe for a search, also counted by revision kind.
+func (m *Metrics) ObserveSearch(repo, op, revision string, start time.Time, failed, warned bool) {
+	finished := time.Now()
+	if len(repo) > 512 {
+		repo = "_overflow"
+	}
+	select {
+	case m.queue <- observation{repo: strings.Clone(repo), op: op, revision: revision, finished: finished, elapsed: finished.Sub(start), failed: failed, warned: warned}:
+	default:
+		m.dropped.Add(1)
+	}
+}
+
+func (m *Metrics) Observe(repo, op string, start time.Time, failed, warned bool) {
 	finished := time.Now()
 	// Invalid requests may carry arbitrarily long repository names. Do not retain
 	// their request buffers in telemetry. Valid repository names fit this bound.
@@ -75,7 +112,7 @@ func (m *Metrics) Observe(repo, op string, start time.Time, failed bool) {
 	}
 	repo = strings.Clone(repo)
 	select {
-	case m.queue <- observation{repo, op, finished, finished.Sub(start), failed}:
+	case m.queue <- observation{repo: repo, op: op, finished: finished, elapsed: finished.Sub(start), failed: failed, warned: warned}:
 	default:
 		m.dropped.Add(1)
 	}
@@ -98,7 +135,7 @@ func (m *Metrics) collect(ctx context.Context) {
 }
 
 func (m *Metrics) aggregate(event observation) {
-	repo, op, failed := event.repo, event.op, event.failed
+	repo, op, failed, warned := event.repo, event.op, event.failed, event.warned
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.buckets == nil {
@@ -134,9 +171,19 @@ func (m *Metrics) aggregate(event observation) {
 		if failed {
 			v.Errors++
 		}
+		if warned {
+			v.Warnings++
+		}
 		return v
 	}
 	b.ByOperation[op] = add(b.ByOperation[op])
+	if event.revision != "" {
+		if b.ByRevision == nil {
+			b.ByRevision = map[string]Metric{}
+		}
+		key := op + "/" + event.revision
+		b.ByRevision[key] = add(b.ByRevision[key])
+	}
 	if _, ok := b.ByRepo[repo]; ok || len(b.ByRepo) < 256 {
 		b.ByRepo[repo] = add(b.ByRepo[repo])
 	} else {
@@ -156,7 +203,7 @@ func (s *Service) statisticsSnapshot(now time.Time) *statisticsSnapshot {
 			delete(s.metrics.buckets, k)
 			continue
 		}
-		copy := Bucket{Minute: v.Minute, ByOperation: maps.Clone(v.ByOperation), ByRepo: maps.Clone(v.ByRepo)}
+		copy := Bucket{Minute: v.Minute, ByOperation: maps.Clone(v.ByOperation), ByRepo: maps.Clone(v.ByRepo), ByRevision: maps.Clone(v.ByRevision)}
 		buckets = append(buckets, copy)
 	}
 	resources, persisted := copyResources(s.metrics.resources), s.metrics.lastPersisted
@@ -166,7 +213,15 @@ func (s *Service) statisticsSnapshot(now time.Time) *statisticsSnapshot {
 	e := syscall.Statfs(s.Root, &fs)
 	var storage map[string]uint64
 	if e == nil {
-		storage = map[string]uint64{"total_bytes": uint64(fs.Blocks) * uint64(fs.Bsize), "available_bytes": uint64(fs.Bavail) * uint64(fs.Bsize)}
+		total, free, _, _ := gitstore.VolumeSpace(s.Root)
+		storage = map[string]uint64{"total_bytes": total, "available_bytes": free}
+		// network = 1 when the data root is a network file system.
+		switch uint32(fs.Type) {
+		case 0x6969, 0xFF534D42, 0xFE534D42, 0x517B: // NFS, CIFS, SMB2, SMB
+			storage["network"] = 1
+		default:
+			storage["network"] = 0
+		}
 	}
 	s.metrics.cached = &statisticsSnapshot{sampledAt: now.UTC(), expiresAt: now.Add(time.Second), buckets: buckets, storage: storage, resources: resources, persisted: persisted}
 	return s.metrics.cached
@@ -176,7 +231,7 @@ func (s *Service) Statistics() any {
 	v := s.statisticsSnapshot(time.Now())
 	// The returned maps, slices and optional resource values belong to this
 	// caller. Their allocation/copying never holds the Observe mutex.
-	return map[string]any{"observations_dropped": s.metrics.dropped.Load(), "observations_pending": len(s.metrics.queue), "instance_id": s.boot, "sampled_at": v.sampledAt, "buckets": copyBuckets(v.buckets), "storage": maps.Clone(v.storage), "resources": copyResources(v.resources), "index_collection": s.IndexCollection(), "latency_bounds_ms": latencyBounds, "latency_bucket_mode": "disjoint-upper-bounds-with-overflow", "last_persisted_at": v.persisted, "scope": "current process search/read/read_many; 24-hour rolling minute buckets; P95 is a histogram upper bound; snapshot cached up to one second"}
+	return map[string]any{"observations_dropped": s.metrics.dropped.Load(), "observations_pending": len(s.metrics.queue), "instance_id": s.boot, "sampled_at": v.sampledAt, "buckets": copyBuckets(v.buckets), "storage": maps.Clone(v.storage), "resources": copyResources(v.resources), "index_collection": s.IndexCollection(), "git_readers": s.gitReaders(), "storage_summary": s.storageSummary.Load(), "latency_bounds_ms": latencyBounds, "latency_bucket_mode": "disjoint-upper-bounds-with-overflow", "last_persisted_at": v.persisted, "scope": "current process search/read/read_many and remote reads (diff_metadata/blob/blobs/scope_availability/directories); 24-hour rolling minute buckets; P95 is a histogram upper bound; snapshot cached up to one second"}
 }
 
 // PublishObservations is independent of query execution. Missing samples stay
@@ -218,6 +273,7 @@ func (s *Service) PublishObservations(ctx context.Context) {
 					s.metrics.lastPersisted = time.Now().UTC()
 					s.metrics.mu.Unlock()
 				}
+
 			}
 			stop()
 		}
@@ -229,7 +285,7 @@ func (s *Service) PublishObservations(ctx context.Context) {
 func observationPayload(snapshot map[string]any) map[string]any {
 	cutoff := time.Now().Unix()/60*60 - 3540
 	repos := map[string]int64{}
-	var requests, failed int64
+	var requests, failed, warned int64
 	for _, b := range snapshot["buckets"].([]Bucket) {
 		if b.Minute < cutoff {
 			continue
@@ -237,6 +293,7 @@ func observationPayload(snapshot map[string]any) map[string]any {
 		for _, m := range b.ByOperation {
 			requests += m.Requests
 			failed += m.Errors
+			warned += m.Warnings
 		}
 		for repo, m := range b.ByRepo {
 			if _, ok := repos[repo]; !ok && len(repos) >= 256 {
@@ -255,5 +312,14 @@ func observationPayload(snapshot map[string]any) map[string]any {
 		items = append(items, traffic{repo, n})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Repo < items[j].Repo })
-	return map[string]any{"observations_dropped": snapshot["observations_dropped"], "schema": 2, "instance_id": snapshot["instance_id"], "sampled_at": snapshot["sampled_at"], "resources": snapshot["resources"], "storage": snapshot["storage"], "index_collection": snapshot["index_collection"], "requests_60m": requests, "errors_60m": failed, "repo_requests_60m": items}
+	return map[string]any{"observations_dropped": snapshot["observations_dropped"], "schema": 2, "instance_id": snapshot["instance_id"], "sampled_at": snapshot["sampled_at"], "resources": snapshot["resources"], "storage": snapshot["storage"], "index_collection": snapshot["index_collection"], "git_readers": snapshot["git_readers"], "storage_summary": snapshot["storage_summary"], "requests_60m": requests, "errors_60m": failed, "warnings_60m": warned, "repo_requests_60m": items}
+}
+
+// gitReaders reports this process's Git reader pool (nil without one).
+func (s *Service) gitReaders() any {
+	// Not s.Git: a storage change replaces it under s.mu.
+	if st, ok := s.readerStats.Load().ReaderStats(); ok {
+		return st
+	}
+	return nil
 }

@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	deployment "github.com/context4ai/sourcegraph/config"
 )
 
 type repeated []string
@@ -49,7 +51,7 @@ func run() int {
 	}
 	endpoint := os.Getenv("SOURCEGRAPH_URL")
 	if endpoint == "" {
-		endpoint = "https://context4ai.org/sourcegraph"
+		endpoint = deployment.Load().PublicURL // config/deployment.json "public_url"
 	}
 	u, e := url.Parse(endpoint)
 	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

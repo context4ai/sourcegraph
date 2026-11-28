@@ -19,6 +19,9 @@ type Config struct {
 	SigningAlgorithm    string   `json:"signing_algorithm"`
 	ReaderSubjects      []string `json:"reader_subjects"` // Deprecated: all enabled SSO users can read.
 	AdminSubjects       []string `json:"admin_subjects"`  // One-time seed only when the role authority is absent.
+	// FromEnvironment: set by the deployment (SOURCEGRAPH_SSO_*). It is then
+	// the only source on every instance: no setup page, no saved record used.
+	FromEnvironment bool `json:"-"`
 }
 
 func (c Config) Validate() error {
@@ -64,6 +67,13 @@ type Session struct {
 	UserID  string    `bson:"user_id"`
 	CSRF    string    `bson:"csrf"`
 	Expires time.Time `bson:"expires_at"`
+	// Token: the caller authenticated with a personal API token instead of a
+	// browser session (never stored). Such requests carry no cookies, so
+	// cross-site request forgery does not apply to them.
+	Token bool `bson:"-"`
+	// Scoped: that token has a visibility scope, so it may not manage
+	// tokens (it could otherwise widen itself). Never stored.
+	Scoped bool `bson:"-"`
 }
 type Flow struct {
 	Provider string    `bson:"provider"`

@@ -32,7 +32,7 @@ func TestPluginDiscoveryRouteAndVisibility(t *testing.T) {
 		query  string
 		public bool
 		status int
-	}{{"&revision=main", true, 200}, {"&revision=main&revision=main", true, 400}, {"&revision=main", false, 404}} {
+	}{{"&revision=main", true, 200}, {"&revision=main&revision=main", true, 400}, {"&revision=main", false, 401}} {
 		store.public = tc.public
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", "/sourcegraph/v1/repo/plugins?repo=org/repo"+tc.query, nil))

@@ -103,12 +103,12 @@ func TestSearchTextBudget(t *testing.T) {
 
 func TestPrepareStillChecksAuthorization(t *testing.T) {
 	calls := 0
-	session, ctx := connectTest(t, NewWithPrepareAuthorization(nil, func(_ context.Context, repo string) error {
+	session, ctx := connectTest(t, NewWithPrepareAuthorization(nil, func(ctx context.Context, repo string) (context.Context, error) {
 		if repo != "org/repo" {
 			t.Errorf("guard saw repository %q", repo)
 		}
 		calls++
-		return contract.Fail("ACCESS_DENIED", "Preparation denied.", 403)
+		return ctx, contract.Fail("ACCESS_DENIED", "Preparation denied.", 403)
 	}))
 	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "prepare", Arguments: map[string]any{"repo": "org/repo", "idempotency_key": "guard-check"}})
 	if err != nil || result == nil || !result.IsError || calls != 1 {
@@ -116,5 +116,20 @@ func TestPrepareStillChecksAuthorization(t *testing.T) {
 	}
 	if !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "ACCESS_DENIED") {
 		t.Fatal("error contract changed")
+	}
+}
+
+func TestSearchTextExplainsUnindexedScan(t *testing.T) {
+	text := searchText(map[string]any{
+		"Meta":   map[string]any{"Repository": "org/repo", "Commit": strings.Repeat("a", 40), "Status": "partial", "Partial": true, "Truncated": false, "Unindexed": true, "StopReason": "complete", "CandidateFiles": float64(3), "ScannedFiles": float64(2), "ScannedBytes": float64(10), "MissingObjects": float64(1), "UncoveredGroups": []any{"web"}, "Coverage": map[string]any{"Profile": "unindexed-text"}},
+		"Result": map[string]any{"Files": []any{}, "FileCount": float64(0), "MatchCount": float64(0)},
+	})
+	for _, want := range []string{"Unindexed: true", "StopReason: \"complete\"", "MissingObjects: 1 file(s)", "UncoveredGroups: [\"web\"]"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "stopped early") {
+		t.Fatalf("complete scan reported as stopped early:\n%s", text)
 	}
 }

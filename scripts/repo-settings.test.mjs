@@ -11,7 +11,7 @@ const settings=source.slice(source.indexOf('  function ensureDraft()'),source.in
 test('settings render for seeded default-branch repositories and preserve explicit branches',()=>{
  for(const branches of [null,undefined,[],['release']]){
   const repo={policy:{branches,default_branch:true,count:1},index_mode:'full'};
-  const ctx={repo,M,A:{user:()=>({})},canRepo:()=>true,keep:()=>[1,'commit'],t:zh=>zh,esc:String,btn2:''};
+  const ctx={repo,M,A:{user:()=>({}),canManage:()=>true},canRepo:()=>true,keep:()=>[1,'commit'],t:zh=>zh,esc:String,btn2:''};
   vm.runInNewContext('let draft;'+settings+'; result={html:settings(),draft};',ctx);
   assert.match(ctx.result.html,/id="pgit-timeout"/);
   assert.match(ctx.result.html,/value="0" selected/);

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/context4ai/sourcegraph/internal/control"
 	"testing"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/gitstore"
 )
 
 func TestGitTimeoutInheritanceAndTaskSnapshot(t *testing.T) {
@@ -137,5 +139,15 @@ func TestGitTimeoutRegistrationIdempotency(t *testing.T) {
 	}
 	if _, err = register(61); err == nil {
 		t.Fatal("invalid timeout accepted")
+	}
+}
+
+func TestJobGitContextCarriesRepositoryGitTimeout(t *testing.T) {
+	d, ok := gitstore.JobCommandTimeout(jobGitContext(context.Background(), 15))
+	if !ok || d != 15*time.Minute {
+		t.Fatalf("job command timeout: %v %v", d, ok)
+	}
+	if _, ok = gitstore.JobCommandTimeout(context.Background()); ok {
+		t.Fatal("query context carries a job limit")
 	}
 }

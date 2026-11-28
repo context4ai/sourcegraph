@@ -37,6 +37,9 @@ type Builder struct {
 	GitRoot string
 	MinFree uint64
 	Root    string
+	// StageRoot holds build stages; it must be on the same filesystem as Root
+	// (shards are renamed into Root/index). Defaults to Root.
+	StageRoot string
 }
 
 // Build indexes every file of one commit from Git objects, like BuildPaths
@@ -54,6 +57,7 @@ func (b Builder) Build(ctx context.Context, t zoektclient.Target, opts Options) 
 	if e != nil {
 		return a, e
 	}
+	store = store.AtEpoch(opts.GitEpoch)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	entries, skipped, e := store.SnapshotEntriesWithCoverage(ctx, t.Repo, t.Commit, nil)

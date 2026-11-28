@@ -3,10 +3,11 @@ package sso
 import (
 	"context"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/sqlstore"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/sqlstore"
 )
 
 type SQLStore struct{ DB *sqlstore.DB }

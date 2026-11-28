@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"time"
+
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/identity"
-	"time"
 )
 
 type Update struct {
@@ -15,6 +17,8 @@ type Update struct {
 	PublicRead          *bool                `json:"public_read,omitempty"`
 	PathGroups          *[]control.PathGroup `json:"path_groups,omitempty"`
 	SyncIntervalMinutes *int                 `json:"sync_interval_minutes,omitempty"`
+	ManualUpdates       *bool                `json:"manual_updates,omitempty"`
+	Tags                *[]string            `json:"tags,omitempty"`
 	IndexSymlinks       *bool                `json:"index_symlinks,omitempty"`
 	IndexGenerated      *bool                `json:"index_generated,omitempty"`
 	Policy              control.Policy       `json:"policy"`
@@ -42,6 +46,11 @@ func validateUpdate(u Update) error {
 	}
 	if u.GitTimeoutMinutes != nil {
 		if err := control.ValidateGitTimeout(*u.GitTimeoutMinutes); err != nil {
+			return err
+		}
+	}
+	if u.Tags != nil {
+		if _, err := control.NormalizeTags(*u.Tags); err != nil {
 			return err
 		}
 	}
@@ -121,6 +130,13 @@ func (s *Service) Update(ctx context.Context, name string, u Update, revision in
 	if u.GitTimeoutMinutes != nil {
 		r.GitTimeoutMinutes = *u.GitTimeoutMinutes
 	}
+	if u.ManualUpdates != nil {
+		r.ManualUpdates = *u.ManualUpdates
+	}
+	if u.Tags != nil {
+		r.Tags, _ = control.NormalizeTags(*u.Tags)
+		r.Tags = s.canonicalTags(ctx, r.Tags, r.Name)
+	}
 	if u.PublicRead != nil {
 		value := *u.PublicRead
 		r.PublicRead = &value
@@ -140,6 +156,8 @@ func (s *Service) Update(ctx context.Context, name string, u Update, revision in
 		r.MaxStorageBytes = *u.MaxStorageBytes
 	}
 	r.Policy = u.Policy
+	// Branches no longer monitored need no fallback (and release their versions).
+	noteReadyHeads(&r)
 	r.Enabled = u.Enabled
 	r.Deleted = u.Deleted
 	r.Updated = time.Now().UTC()
@@ -158,10 +176,12 @@ func (s *Service) Update(ctx context.Context, name string, u Update, revision in
 	// Path changes invalidate the indexed scope; retention changes take effect
 	// at the next synchronization or preparation while already published
 	// snapshots remain available.
+	indexed := recordGenerations(r)
 	if groupsChanged {
 		r.DefaultBranch = ""
 		r.ObservedAt = time.Time{}
 		r.Heads = map[string]string{}
+		r.ReadyHeads = nil
 		r.Versions = nil
 		r.Scopes = nil
 		r.LastIndexedAt = time.Time{}
@@ -171,6 +191,50 @@ func (s *Service) Update(ctx context.Context, name string, u Update, revision in
 	if len(r.Audit) > 256 {
 		r.Audit = r.Audit[len(r.Audit)-256:]
 	}
-	e = s.DB.Replace(ctx, r, revision)
+	// Indexes the path change released are touched before the change is
+	// saved, as every release does (see mutateReleasing).
+	released, e := s.touchReleased(indexed, r)
+	if e != nil {
+		return control.Repository{}, e
+	}
+	if e = s.DB.Replace(ctx, r, revision); e == nil {
+		s.retireGenerations(released)
+	}
 	return projectRepository(s.markStorage(r)), e
+}
+
+// MinUserSyncIntervalMinutes is the shortest automatic update interval a
+// caller without site administration may choose; administrators may go lower.
+const MinUserSyncIntervalMinutes = 30
+
+// Warning accompanies a request that succeeded with an adjusted value.
+type Warning struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// LimitSyncInterval raises an interval below MinUserSyncIntervalMinutes to it
+// for callers that are not administrators, and says so. current is the
+// repository's interval (0 for a new registration); keeping an existing
+// shorter interval unchanged is allowed.
+func LimitSyncInterval(ctx context.Context, minutes *int, current int) []Warning {
+	if minutes == nil || *minutes >= MinUserSyncIntervalMinutes || identity.IsAdmin(ctx) || identity.TokenOwnerAdmin(ctx) || *minutes == current {
+		return nil
+	}
+	requested := *minutes
+	*minutes = MinUserSyncIntervalMinutes
+	return []Warning{{Code: "SYNC_INTERVAL_RAISED", Message: fmt.Sprintf("Only administrators can update a repository more often than every %d minutes; the interval was set to %d minutes instead of %d.", MinUserSyncIntervalMinutes, MinUserSyncIntervalMinutes, requested)}}
+}
+
+// LimitUpdate applies LimitSyncInterval to a settings change of a registered
+// repository.
+func (s *Service) LimitUpdate(ctx context.Context, name string, u *Update) []Warning {
+	if u.SyncIntervalMinutes == nil {
+		return nil
+	}
+	current := 0
+	if r, err := s.Repo(ctx, name); err == nil {
+		current = r.SyncInterval()
+	}
+	return LimitSyncInterval(ctx, u.SyncIntervalMinutes, current)
 }

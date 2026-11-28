@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>系统设置 · Context Source Graph</title>
+  <title>系统设置 · {{brand}}</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/base.css">
   <script src="assets/app.js"></script>
@@ -22,11 +22,25 @@
         <fieldset id="storage-fields" disabled class="space-y-3">
           <label class="block"><span class="text-muted" data-en="Base directory">基础目录</span><span class="mt-1.5 flex items-center rounded-control bg-ink/[0.04] ring-1 ring-transparent focus-within:ring-ink/20"><input id="storage-base" required placeholder="/var/lib/context/sourcegraph" autocomplete="off" spellcheck="false" class="min-w-0 flex-1 bg-transparent py-2 pl-3 font-mono text-[13.5px] outline-none"><span class="shrink-0 pr-3 font-mono text-[13.5px] text-muted">/space</span></span></label>
         </fieldset>
-        <p class="border-l-2 border-warn pl-3 text-[13px] text-muted" data-en="Changing it deletes existing Git copies and indexes; repositories sync again. Registrations and settings are kept.">修改会删除已有的 Git 副本和索引，仓库需要重新同步；仓库登记和设置会保留</p>
+        <p id="storage-warning" class="border-l-2 border-warn pl-3 text-[13px] text-muted" data-en="Changing it deletes existing Git copies and indexes; repositories sync again. Registrations and settings are kept.">修改会删除已有的 Git 副本和索引，仓库需要重新同步；仓库登记和设置会保留</p>
         <div class="flex flex-wrap items-center gap-3 border-t rule pt-4">
           <p id="storage-status" role="status" aria-live="polite" class="mr-auto min-w-0 break-all text-[13px] text-muted"></p>
           <button id="storage-reload" type="button" class="rounded-control px-3 py-1.5 text-[13.5px] text-muted hover:bg-ink/[0.05] hover:text-ink disabled:opacity-40" data-en="Reload">重新加载</button>
           <button id="storage-save" type="submit" disabled class="rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90 disabled:opacity-40" data-en="Save">保存</button>
+        </div>
+      </form>
+    </section>
+    <section class="grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
+      <div><h2 class="type-section" data-en="Storage capacity">存储容量</h2><p class="mt-3 text-[14px] text-muted" data-en="The storage allocated to this service. It bounds disk writes and is shown on the operations page; shared storage may report a much larger nominal size.">分配给本服务的存储容量。它限制磁盘写入，并显示在运维页；共享存储报告的总量可能只是名义值。</p></div>
+      <form id="capacity-form" class="field space-y-5 p-5 text-[14px] sm:p-6">
+        <fieldset id="capacity-fields" disabled>
+          <label class="block"><span data-en="Capacity (GiB)">容量（GiB）</span><span class="mt-1 block text-[13px] text-muted" data-en="Default 10,000 GiB (10 T, about 9.77 TiB)">默认 10,000 GiB（10 T，约 9.77 TiB）</span><input id="capacity-gib" type="number" min="1" step="1" class="mt-2 block w-full rounded-control bg-ink/[0.04] px-3 py-2 font-mono outline-none ring-1 ring-transparent focus:ring-ink/20"></label>
+          <p id="capacity-volume" class="mt-3 text-[13px] text-muted"></p>
+        </fieldset>
+        <div class="flex flex-wrap items-center gap-3 border-t rule pt-4">
+          <p id="capacity-status" role="status" aria-live="polite" class="mr-auto min-w-0 break-all text-[13px] text-muted"></p>
+          <button id="reload-capacity" type="button" disabled class="rounded-control px-3 py-1.5 text-[13.5px] text-muted hover:bg-ink/[0.05] hover:text-ink disabled:opacity-40" data-en="Reload">重新加载</button>
+          <button id="save-capacity" type="submit" disabled class="rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90 disabled:opacity-40" data-en="Save">保存</button>
         </div>
       </form>
     </section>
@@ -59,7 +73,20 @@
       </form>
     </section>
     <section class="grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
-      <div><h2 class="type-section" data-en="Read access">读取权限</h2><p class="mt-3 text-[14px] text-muted" data-en="Whether people who are not signed in can query registered code">是否允许未登录的人查询已登记的代码</p></div>
+      <div><h2 class="type-section" data-en="Appearance">外观</h2><p class="mt-3 text-[14px] text-muted" data-en="The site name in the top-left corner of every page">页面左上角显示的站点名称</p></div>
+      <form id="appearance-form" class="field space-y-5 p-5 text-[14px] sm:p-6">
+        <fieldset id="appearance-fields" disabled>
+          <label class="block"><span data-en="Site name">站点名称</span><span class="mt-1 block text-[13px] text-muted" data-en="At most 40 characters; leave empty to show Sourcegraph">最多 40 个字符；留空显示 Sourcegraph</span><input id="site-name" maxlength="40" placeholder="Sourcegraph" class="mt-2 block w-full rounded-control bg-ink/[0.04] px-3 py-2 outline-none ring-1 ring-transparent focus:ring-ink/20"></label>
+        </fieldset>
+        <div class="flex flex-wrap items-center gap-3 border-t rule pt-4">
+          <p id="appearance-status" role="status" aria-live="polite" class="mr-auto min-w-0 break-all text-[13px] text-muted"></p>
+          <button id="reload-appearance" type="button" disabled class="rounded-control px-3 py-1.5 text-[13.5px] text-muted hover:bg-ink/[0.05] hover:text-ink disabled:opacity-40" data-en="Reload">重新加载</button>
+          <button id="save-appearance" type="submit" disabled class="rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90 disabled:opacity-40" data-en="Save">保存</button>
+        </div>
+      </form>
+    </section>
+    <section class="grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
+      <div><h2 class="type-section" data-en="Access">访问权限</h2><p class="mt-3 text-[14px] text-muted" data-en="Whether people who are not signed in can query registered code, and whether signed-in users can register repositories">是否允许未登录的人查询已登记的代码，以及登录用户能否登记仓库</p></div>
       <form id="access-form" class="field space-y-5 p-5 text-[14px] sm:p-6">
         <fieldset id="access-fields" disabled>
           <label class="flex cursor-pointer items-start gap-3"><input id="public-read" type="checkbox" class="mt-1 accent-current"><span><span class="block" data-en="Allow queries without sign-in">允许未登录查询</span><span class="mt-1 block text-[13px] text-muted" data-en="Website, HTTP and MCP allow anonymous reads without a token">包括网站、HTTP 和 MCP 允许匿名（无需 Token）读取</span></span></label>
@@ -80,8 +107,8 @@
       <div><h2 class="type-section" data-en="Code sources">代码源</h2><p class="mt-3 text-[14px] text-muted" data-en="Where registered repositories are fetched from, and the global tokens used to fetch them. Users can add personal tokens in their own settings; those are tried first.">登记的仓库从这里的代码源拉取代码。每个代码源配置一个全局令牌；用户可在个人设置里配置自己的令牌，优先使用。</p></div>
       <div class="credential-forms min-w-0 space-y-5"></div>
     </section>
-    <section class="grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
-      <h2 class="type-section" data-en="Clear logs">清除日志</h2>
+        <section class="grid gap-6 border-t rule py-10 lg:grid-cols-[minmax(0,4fr)_minmax(0,8fr)] lg:gap-12">
+      <div><h2 class="type-section" data-en="Other">其他</h2></div>
       <div class="field space-y-4 p-5 text-[14px] sm:p-6">
         <p data-en="Clear completed preparation tasks across repositories. Queued and running tasks, repositories and indexes are kept.">清除所有仓库已完成的准备任务记录。保留排队中、运行中任务及仓库和索引。</p>
         <button id="clear-jobs" class="rounded-control bg-ink/5 px-4 py-2" data-en="Clear completed tasks">清除已完成任务记录</button>

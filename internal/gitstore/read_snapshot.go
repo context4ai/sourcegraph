@@ -2,10 +2,12 @@ package gitstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
 	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 )
 
 // Reader retains a checked immutable commit and scope. The service must hold its
@@ -14,14 +16,17 @@ type Reader struct {
 	store  *Store
 	path   string
 	commit string
+	// pooled: the commit was confirmed by the store's reader pool, which
+	// then also serves this reader's regular files (readPooled).
+	pooled bool
 }
 
 func (s *Store) OpenReader(ctx context.Context, repo, commit string) (*Reader, error) {
-	p, err := s.fixed(ctx, repo, commit)
+	p, pooled, err := s.fixedReader(ctx, repo, commit)
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{store: s, path: p, commit: commit}, nil
+	return &Reader{store: s, path: p, commit: commit, pooled: pooled}, nil
 }
 
 func ValidateReadRange(path string, start, end int) error {
@@ -42,6 +47,7 @@ func (s *Store) Read(ctx context.Context, repo, commit, path string, start, end 
 	if !s.allows(path, false) {
 		return result, contract.Fail("PATH_NOT_INDEXED", "Path is outside the registered scope.", 404)
 	}
+	stagetime.Enter(ctx, "git_open")
 	r, err := s.OpenReader(ctx, repo, commit)
 	if err != nil {
 		return result, err
@@ -69,6 +75,12 @@ func (r *Reader) read(ctx context.Context, path string, start, end, maxBytes int
 	if maxBytes < 1 || maxBytes > MaxReadBytes {
 		return result, contract.Fail("INVALID_READ_BUDGET", "Use a positive read budget no greater than 256 KiB.", 400)
 	}
+	if r.pooled {
+		if f, handled, err := r.readPooled(ctx, path, start, end, maxBytes, batch); handled {
+			return f, err
+		}
+	}
+	stagetime.Enter(ctx, "git_resolve")
 	e, err := r.store.resolvePath(ctx, r.path, "", r.commit, path, nil)
 	if err != nil && LinkErrorCode(err) != "" {
 		raw, rawErr := r.store.entry(ctx, r.path, r.commit, path)
@@ -97,6 +109,7 @@ func (r *Reader) read(ctx context.Context, path string, start, end, maxBytes int
 		return result, contract.Fail("NOT_A_FILE", "Path is a directory; use list to browse it.", 422)
 	}
 	if e.Size == nil {
+		stagetime.Enter(ctx, "git_size")
 		sizes, err := r.store.blobSizes(ctx, r.path, []Entry{e})
 		if err != nil {
 			return result, err
@@ -107,7 +120,8 @@ func (r *Reader) read(ctx context.Context, path string, start, end, maxBytes int
 		}
 		e.Size = &size
 	}
-	bounded, cancel := context.WithTimeout(ctx, r.store.timeout)
+	stagetime.Enter(ctx, "git_content")
+	bounded, cancel := context.WithTimeout(ctx, r.store.commandTimeout(ctx))
 	defer cancel()
 	c := r.store.command(bounded, r.path, "cat-file", "blob", e.BlobOID)
 	c.Stderr = io.Discard
@@ -142,4 +156,107 @@ func (r *Reader) read(ctx context.Context, path string, start, end, maxBytes int
 		return File{Path: path, Commit: r.commit, Encoding: "utf-8"}, contract.Fail("GIT_OPERATION_FAILED", "Cannot read Git object.", 500)
 	}
 	return result, readErr
+}
+
+// readPooled reads a regular file of at most readerMaxBlob bytes through the
+// reader pool. handled is false when the one-shot path must answer instead:
+// the pool is busy at its limit, the process failed, or the path is anything
+// but such a file (missing paths, links and their targets, submodules,
+// directories and large files keep the one-shot behaviour and errors).
+func (r *Reader) readPooled(ctx context.Context, path string, start, end, maxBytes int, batch bool) (File, bool, error) {
+	pool := r.store.readers
+	blank := File{Path: path, Commit: r.commit, Encoding: "utf-8"}
+	stagetime.Enter(ctx, "git_resolve")
+	proc, err := pool.acquire(ctx, r.path, "git_resolve")
+	if err != nil {
+		return blank, true, err
+	}
+	if proc == nil {
+		return blank, false, nil
+	}
+	reuse := false
+	defer func() { pool.release(proc, reuse) }()
+	timeout := r.store.commandTimeout(ctx)
+	var info objectInfo
+	err = exchange(ctx, proc, timeout, func() error {
+		answers, e := proc.infos([]string{r.commit + ":" + path})
+		if e == nil {
+			info = answers[0]
+		}
+		return e
+	})
+	if done, err := readerFailure(ctx, pool, err); done {
+		return blank, err != nil, err
+	}
+	reuse = true
+	if !info.regularFile() || info.size > readerMaxBlob {
+		pool.fallback()
+		return blank, false, nil
+	}
+	result := blank
+	result.BlobOID, result.Kind = info.oid, "file"
+	stagetime.Enter(ctx, "git_content")
+	reuse = false
+	var out File
+	var readErr error
+	var object *io.LimitedReader
+	err = exchange(ctx, proc, timeout, func() error {
+		var e error
+		if object, e = proc.contents(info.oid, info.size); e != nil {
+			return e
+		}
+		out, readErr, _ = readContent(object, result, info.size, start, end, maxBytes, batch)
+		return nil
+	})
+	if done, err := readerFailure(ctx, pool, err); done {
+		return blank, err != nil, err
+	}
+	var ce *contract.Error
+	if errors.As(readErr, &ce) && ce.Code == "GIT_OPERATION_FAILED" {
+		// The object stream broke off: let the one-shot path answer.
+		pool.fallback()
+		return blank, false, nil
+	}
+	// Read the rest of the object to keep the process in step. A stream out
+	// of step means what was read may be wrong; a slow drain only costs the
+	// process, not the answer already read.
+	var drainErr error
+	err = exchange(ctx, proc, timeout, func() error {
+		reuse, drainErr = proc.finish(object)
+		return drainErr
+	})
+	switch {
+	case ctx.Err() != nil:
+		reuse = false
+		return blank, true, ctx.Err()
+	case drainErr != nil && !errors.Is(err, context.DeadlineExceeded):
+		reuse = false
+		pool.fallback()
+		return blank, false, nil
+	case err != nil:
+		reuse = false
+	}
+	return out, true, readErr
+}
+
+// readerFailure classifies an exchange error: done is false without one;
+// otherwise err is the request's cancellation or deadline to return, or nil
+// when the caller should fall back to the one-shot path.
+func readerFailure(ctx context.Context, pool *readerPool, err error) (done bool, _ error) {
+	if err == nil {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true, err
+	}
+	pool.fallback()
+	return true, nil
+}
+
+// regularFile: a blob with a regular-file mode (100644 or 100755).
+func (i objectInfo) regularFile() bool {
+	return !i.missing && !i.submodule && i.typ == "blob" && (i.mode == "100644" || i.mode == "100755")
 }

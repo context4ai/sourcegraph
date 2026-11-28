@@ -27,6 +27,8 @@ type StorageSettings struct {
 	UpdatedAt          time.Time     `json:"updated_at"`
 	CleanupPending     bool          `json:"cleanup_pending"`
 	PreviousSpace      string        `json:"previous_space,omitempty"`
+	// Fixed: the deployment fixes the data directory (shared by all instances).
+	Fixed bool `json:"fixed,omitempty"`
 }
 type storageSlot struct {
 	current      atomic.Pointer[StorageSettings]
@@ -37,6 +39,9 @@ type storageSlot struct {
 func (s *Service) StorageSettings() StorageSettings {
 	if v := s.storage.current.Load(); v != nil {
 		return *v
+	}
+	if s.fixedStorage {
+		return StorageSettings{Values: StorageValues{BaseDirectory: s.Root}, EffectiveDirectory: s.Root, Fixed: true}
 	}
 	return StorageSettings{Values: StorageValues{BaseDirectory: s.Root}, EffectiveDirectory: filepath.Join(s.Root, "space")}
 }
@@ -82,7 +87,12 @@ func (s *Service) InitStorage() error {
 		lock.Close()
 		return err
 	}
+	g = withReaderPool(g)
+	if s.Git != nil {
+		s.Git.CloseReaders()
+	}
 	s.Git = g
+	s.readerStats.Store(g)
 	s.Builder.GitRoot = root
 	s.storage.lock = lock
 	s.storage.current.Store(&v)
@@ -96,6 +106,9 @@ func (s *Service) InitStorage() error {
 // Holding preparation excludes fetch/index/cleanup; TryLock avoids waiting for
 // a long build or blocking queries while a settings request is queued.
 func (s *Service) ChangeStorage(ctx context.Context, revision int64, base string, create bool) (StorageSettings, error) {
+	if s.fixedStorage {
+		return s.StorageSettings(), contract.Fail("STORAGE_FIXED", "The data directory is fixed by the deployment and shared by all instances; it cannot be changed here.", 409)
+	}
 	if !s.preparation.TryLock() {
 		return StorageSettings{}, contract.Fail("PREPARATION_ACTIVE", "Wait for repository preparation to finish before changing storage.", 409)
 	}
@@ -158,7 +171,12 @@ func (s *Service) ChangeStorage(ctx context.Context, revision int64, base string
 		return old, contract.Fail("STORAGE_SAVE_FAILED", "Storage configuration was not saved; the previous directory remains active.", 503)
 	}
 
+	// The previous directory is cleaned next: stop its reader processes. The
+	// new pool starts only now that the change is committed.
+	s.Git.CloseReaders()
+	g = withReaderPool(g)
 	s.Git = g
+	s.readerStats.Store(g)
 	s.Builder.GitRoot = root
 	previous := s.storage.lock
 	s.storage.lock = lock
@@ -226,6 +244,7 @@ func (s *Service) markStorage(r control.Repository) control.Repository {
 			r.Versions[i].Generation = 0
 			r.Versions[i].Shards = 0
 			r.Versions[i].Files = 0
+			r.Versions[i].ContentReady = false
 		}
 		scopes := make(map[string]control.ScopeState, len(r.Scopes))
 		for name, state := range r.Scopes {
@@ -234,10 +253,20 @@ func (s *Service) markStorage(r control.Repository) control.Repository {
 				state.Versions[i].Generation = 0
 				state.Versions[i].Shards = 0
 				state.Versions[i].Files = 0
+				state.Versions[i].ContentReady = false
 			}
 			scopes[name] = state
 		}
 		r.Scopes = scopes
 	}
 	return r
+}
+
+// withReaderPool gives g long-lived Git reader processes for queries unless
+// SOURCEGRAPH_GIT_READER_POOL=off (a rollback switch that needs no rebuild).
+func withReaderPool(g *gitstore.Store) *gitstore.Store {
+	if os.Getenv("SOURCEGRAPH_GIT_READER_POOL") == "off" {
+		return g
+	}
+	return g.WithReaderPool()
 }

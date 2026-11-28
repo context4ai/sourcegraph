@@ -9,6 +9,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +35,9 @@ type Record struct {
 	Expires    *time.Time `bson:"expires_at,omitempty"`
 	Invalid    bool       `bson:"invalid"`
 	Updated    time.Time  `bson:"updated_at"`
+	// EnvHash marks a status record for a deployment-environment token: it
+	// applies only while the environment still supplies that token.
+	EnvHash string `bson:"env_hash,omitempty"`
 }
 type Status struct {
 	Revision   int64      `json:"revision"`
@@ -53,10 +60,12 @@ type Candidate struct {
 	revision    int64
 }
 type Manager struct {
-	store         Store
-	aead          cipher.AEAD
-	mu            sync.Mutex
-	legacyInvalid map[string]bool
+	store Store
+	aead  cipher.AEAD
+	mu    sync.Mutex
+	// GitHubProxy supplies the proxy lines (https_proxy=…) used to reach GitHub,
+	// nil when off; it is used to read a saved token's expiry.
+	GitHubProxy func() []string
 }
 
 // New reads deployment environment tokens through each code source's token_env.
@@ -105,7 +114,7 @@ func New(root string, store Store) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{store: store, aead: aead, legacyInvalid: map[string]bool{}}, nil
+	return &Manager{store: store, aead: aead}, nil
 }
 func recordID(owner, kind string) string {
 	sum := sha256.Sum256([]byte(owner + "\x00" + kind))
@@ -132,10 +141,13 @@ func (m *Manager) load(ctx context.Context, owner, kind string) (Record, string,
 	if errors.Is(err, missing) {
 		r = Record{ID: id}
 		if owner == Global {
-			m.mu.Lock()
-			r.Invalid = m.legacyInvalid[kind]
-			m.mu.Unlock()
-			return r, codesources.EnvToken(kind), nil
+			env := codesources.EnvToken(kind)
+			// Shared status of the environment token (every instance sees the
+			// same "invalid" state); a changed token starts valid again.
+			if status, err := m.store.Get(ctx, envStatusID(kind)); err == nil && env != "" && status.EnvHash == envHash(env) {
+				r.Invalid = status.Invalid
+			}
+			return r, env, nil
 		}
 		return r, "", nil
 	}
@@ -235,7 +247,18 @@ func (m *Manager) Save(ctx context.Context, owner, kind string, in Input) (Statu
 	if err = m.store.Save(ctx, r, in.Revision); err != nil {
 		return Status{}, err
 	}
+	if kind == "github" && in.Token != nil && token != "" {
+		go m.learnGitHubExpiry(owner, kind, r.Revision, token)
+	}
 	return status(r, token, time.Now()), nil
+}
+
+// Policy narrows the credential chain; no narrowing is defined yet.
+type Policy struct{}
+
+// CandidatesFor applies a policy to the credential chain.
+func (m *Manager) CandidatesFor(ctx context.Context, owner, provider string, _ Policy) ([]Candidate, error) {
+	return m.Candidates(ctx, owner, provider)
 }
 
 // Credential providers are isolated; repository owners take precedence.
@@ -288,9 +311,7 @@ func (m *Manager) Report(ctx context.Context, c Candidate, invalid bool) {
 		return
 	}
 	if r.Revision == 0 {
-		m.mu.Lock()
-		m.legacyInvalid[c.kind] = invalid
-		m.mu.Unlock()
+		m.saveEnvStatus(ctx, c.kind, c.Token, invalid)
 		return
 	}
 	old := r.Revision
@@ -344,4 +365,122 @@ func legacyKey(root string) ([]byte, error) {
 		return nil, errors.New("unsafe code credential key permissions")
 	}
 	return os.ReadFile(path)
+}
+
+func envStatusID(kind string) string { return "env-status:" + recordID(Global, kind) }
+
+func envHash(token string) string {
+	sum := sha256.Sum256([]byte("env-token\x00" + token))
+	return hex.EncodeToString(sum[:])
+}
+
+// saveEnvStatus records whether the deployment-environment token was rejected.
+func (m *Manager) saveEnvStatus(ctx context.Context, kind, token string, invalid bool) {
+	id := envStatusID(kind)
+	next := Record{ID: id, Invalid: invalid, EnvHash: envHash(token), Updated: time.Now().UTC()}
+	current, err := m.store.Get(ctx, id)
+	switch {
+	case errors.Is(err, missing):
+		next.Revision = 1
+		_ = m.store.Save(ctx, next, 0)
+	case err == nil:
+		next.Revision = current.Revision + 1
+		_ = m.store.Save(ctx, next, current.Revision)
+	}
+}
+
+// Describe names a candidate without its token: source pat or anonymous, and
+// whose it is (Global for the site's).
+func (c Candidate) Describe() (source, owner string) {
+	switch {
+	case c.Token == "":
+		source = "anonymous"
+	default:
+		source = "pat"
+	}
+	return source, c.owner
+}
+
+// GitHubUserAPI answers with the token's expiry in a response header.
+var GitHubUserAPI = "https://api.github.com/user"
+
+// learnGitHubExpiry asks GitHub for a newly saved token's expiry (the
+// GitHub-Authentication-Token-Expiration header) and records it, replacing a
+// typed date, so expiry warnings use the real date. It runs after the save
+// returns; a token that does not expire or a GitHub that does not answer
+// leaves the record as saved. The revision is kept so an open form can still
+// save, and the write is skipped when the token changed meanwhile.
+func (m *Manager) learnGitHubExpiry(owner, kind string, revision int64, token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	expires, err := m.githubTokenExpiry(ctx, token)
+	if err != nil {
+		slog.Info("github token expiry not read", "component", "credentials", "owner", owner, "error", err)
+		return
+	}
+	if expires == nil {
+		slog.Info("github token has no expiry", "component", "credentials", "owner", owner)
+		return
+	}
+	r, current, err := m.load(ctx, owner, kind)
+	if err != nil || r.Revision != revision || current != token {
+		return
+	}
+	r.Expires = expires
+	if err := m.store.Save(ctx, r, revision); err != nil {
+		slog.Info("github token expiry not saved", "component", "credentials", "owner", owner, "error", err)
+		return
+	}
+	slog.Info("github token expiry read from GitHub", "component", "credentials", "owner", owner, "expires_at", expires.Format(time.RFC3339))
+}
+
+func (m *Manager) githubTokenExpiry(ctx context.Context, token string) (*time.Time, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, GitHubUserAPI, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "token "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	if m.GitHubProxy != nil {
+		if proxy := proxyURL(m.GitHubProxy()); proxy != nil {
+			transport.Proxy = http.ProxyURL(proxy)
+		}
+	}
+	resp, err := (&http.Client{Transport: transport, Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return nil, errors.New("GitHub unreachable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub answered %d", resp.StatusCode)
+	}
+	raw := strings.TrimSpace(resp.Header.Get("GitHub-Authentication-Token-Expiration"))
+	if raw == "" {
+		return nil, nil
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05 MST", "2006-01-02 15:04:05 -0700", time.RFC3339} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			t = t.UTC()
+			return &t, nil
+		}
+	}
+	return nil, fmt.Errorf("unrecognized expiry %q", raw)
+}
+
+// proxyURL picks https_proxy (else all_proxy, http_proxy) from proxy lines.
+func proxyURL(env []string) *url.URL {
+	values := map[string]string{}
+	for _, line := range env {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			values[strings.ToLower(k)] = v
+		}
+	}
+	for _, key := range []string{"https_proxy", "all_proxy", "http_proxy"} {
+		if u, err := url.Parse(values[key]); err == nil && values[key] != "" && u.Host != "" {
+			return u
+		}
+	}
+	return nil
 }

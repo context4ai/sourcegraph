@@ -3,13 +3,14 @@ package service
 import (
 	"context"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/contract"
-	"github.com/context4ai/sourcegraph/internal/control"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/control"
 )
 
 func TestSnapshotRetentionPreservesPinsHeadsAndActiveJobs(t *testing.T) {

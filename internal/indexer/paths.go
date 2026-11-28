@@ -29,6 +29,7 @@ func (b Builder) BuildPaths(ctx context.Context, t zoektclient.Target, paths []s
 	if err != nil {
 		return artifact, err
 	}
+	store = store.AtEpoch(opts.GitEpoch)
 	store, err = store.ForGroup(t.Repo, t.Group)
 	if err != nil {
 		return artifact, err

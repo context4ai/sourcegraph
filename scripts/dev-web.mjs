@@ -15,7 +15,7 @@ http.createServer(async (req, res) => {
     const proxy = http.request(dest, { method: req.method, headers: { ...req.headers } }, upstream => { res.writeHead(upstream.statusCode, upstream.headers); upstream.pipe(res); });
     proxy.on('error', () => { res.writeHead(502); res.end(); }); req.pipe(proxy); return;
   }
-  if ((req.method === 'GET' || req.method === 'HEAD') && /^\/(index|code|repos|repo|connect|operations|query-errors|login|users|api-tokens|user-settings|settings)\.html$/.test(sub)) {
+  if ((req.method === 'GET' || req.method === 'HEAD') && /^\/(index|code|repos|repo|connect|operations|query-errors|login|cli-login|users|api-tokens|user-settings|settings)\.html$/.test(sub)) {
     const page = sub.slice(1, -5);
     res.writeHead(308, { Location: '/sourcegraph/' + (page === 'index' ? '' : page) + u.search });
     return res.end();

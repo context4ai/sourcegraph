@@ -3,17 +3,18 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"github.com/context4ai/sourcegraph/internal/contract"
-	"github.com/context4ai/sourcegraph/internal/control"
-	"github.com/context4ai/sourcegraph/internal/gitstore"
-	"github.com/context4ai/sourcegraph/internal/indexer"
-	"github.com/context4ai/sourcegraph/internal/zoektclient"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/gitstore"
+	"github.com/context4ai/sourcegraph/internal/indexer"
+	"github.com/context4ai/sourcegraph/internal/zoektclient"
 )
 
 func TestManifestCacheReuseReplaceRemove(t *testing.T) {
