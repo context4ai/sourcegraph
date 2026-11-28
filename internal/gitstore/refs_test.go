@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // refFixture builds a remote with branches, an annotated tag, a nested tag, a
@@ -157,8 +158,25 @@ func TestRetentionPendingReadsMarkerOnly(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(p, "snapshot-retention"), []byte(a+"\n"+b+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	marker := filepath.Join(p, "snapshot-retention")
+	age := func(d time.Duration) {
+		t.Helper()
+		at := time.Now().Add(-d)
+		if err := os.Chtimes(marker, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// B left retention: collected at most daily after the last rewrite.
+	if pending(a) || pending(a, b) {
+		t.Fatal("a rewrite less than a day old is not due")
+	}
+	age(25 * time.Hour)
 	if !pending(a) || pending(a, b) {
-		t.Fatal("pending detection")
+		t.Fatal("a day after the rewrite, a commit that left is due")
+	}
+	age(8 * 24 * time.Hour)
+	if !pending(a, b) {
+		t.Fatal("a week after the rewrite, collection is due")
 	}
 	// Marker {A}; B was fetched, then revoked before collection: the set is {A}
 	// again, so only the invalidated marker reveals B's objects.

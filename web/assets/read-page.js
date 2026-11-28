@@ -23,10 +23,12 @@ function renderHead(){
  $('#meta').textContent=[detail,pin].filter(Boolean).join(' · ');
  $('#in-file').classList.toggle('hidden',!state.path||state.directory);$('#in-file').href=searchURL(state.repo,state.commit,{glob:[fileGlob(state.path)]},state.branch);
  $('#latest').classList.toggle('hidden',!state.branch);$('#latest').href=codeURL(state.repo,state.branch,state.path);
- $('#source-link').classList.toggle('hidden',!state.path||!state.commit||!state.host);$('#source-link').href=sourceURL(state.repo,state.commit,state.path,state.sel,state.host);
+ $('#source-link').classList.toggle('hidden',!state.path||!state.commit||!state.host);$('#source-link').href=sourceURL(state.repo,state.commit,state.path,state.sel,state.host);sourceLabel();
  $('#copy-path').disabled=!state.path;$('#copy-code').disabled=!lines.length||state.directory;
  $('#permalink').disabled=!state.commit;$('#cite').disabled=!state.commit;
 }
+// The source link names the repository's code host (both languages, so a language switch keeps it).
+function sourceLabel(){const el=$('#source-link');if(!state.host)return;let h=state.host;try{h=new URL(state.host).host;}catch(_){}el.dataset.zh='在 '+h+' 查看';el.dataset.en='View on '+h;el.innerHTML=A.lang()==='en'?el.dataset.en:el.dataset.zh;}
 // The source link uses the host recorded at registration, else the current host of the repository's source.
 function loadHost(repo){
  if(state.hostRepo===repo)return;

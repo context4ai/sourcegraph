@@ -119,7 +119,7 @@ func TestResolveAnyBranchOrTagFromRemote(t *testing.T) {
 	if _, err = s.Resolve(ctx, "org/repo", "abc123"); code(err) != "SHORT_SHA_UNSUPPORTED" {
 		t.Fatalf("short sha: %v", err)
 	}
-	entries, err := os.ReadDir(refsRoot(s.Root))
+	entries, err := os.ReadDir(s.refsDir())
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("scratch directories left behind: %v %v", entries, err)
 	}
@@ -202,11 +202,11 @@ func TestRequestWaitLeavesResponseMargin(t *testing.T) {
 
 func TestRefsAndResolveHidePrivateRepositories(t *testing.T) {
 	s := visibilityFixture()
-	ctx := identity.WithActor(context.Background(), "sso:bob")
-	if _, err := s.Refs(ctx, "org/private", RefsQuery{}); code(err) != "REPOSITORY_NOT_FOUND" {
+	ctx := identity.WithAnonymous(context.Background(), "anon")
+	if _, err := s.Refs(ctx, "org/private", RefsQuery{}); code(err) != "REPOSITORY_SIGN_IN_REQUIRED" {
 		t.Fatalf("refs: %v", err)
 	}
-	if _, err := s.Resolve(ctx, "org/private", "feature"); code(err) != "REPOSITORY_NOT_FOUND" {
+	if _, err := s.Resolve(ctx, "org/private", "feature"); code(err) != "REPOSITORY_SIGN_IN_REQUIRED" {
 		t.Fatalf("resolve: %v", err)
 	}
 }

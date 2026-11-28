@@ -298,7 +298,7 @@ func TestReadManyPrivateRepositoryStaysHidden(t *testing.T) {
 	ctx := identity.WithAnonymous(context.Background(), "anonymous")
 	out, err := s.ReadMany(ctx, "org/repo", "main", []contract.ReadItemRequest{{Path: "file", StartLine: 1, EndLine: 1}})
 	var problem *contract.Error
-	if !errors.As(err, &problem) || problem.Code != "REPOSITORY_NOT_FOUND" || len(out.Items) != 0 || out.Commit != "" || db.calls != 1 {
+	if !errors.As(err, &problem) || problem.Code != "REPOSITORY_SIGN_IN_REQUIRED" || len(out.Items) != 0 || out.Commit != "" || db.calls != 1 {
 		t.Fatalf("private repository leaked: %+v %v", out, err)
 	}
 }

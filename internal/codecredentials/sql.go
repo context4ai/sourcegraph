@@ -3,6 +3,7 @@ package codecredentials
 import (
 	"context"
 	"errors"
+
 	"github.com/context4ai/sourcegraph/internal/secretstore"
 	"github.com/context4ai/sourcegraph/internal/sqlstore"
 )

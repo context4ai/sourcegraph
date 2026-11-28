@@ -13,6 +13,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 var ErrMissing = errors.New("secret not configured")
@@ -46,6 +47,27 @@ func (m mongoBackend) insert(ctx context.Context, id string, data []byte) error 
 		return ErrExists
 	}
 	if e != nil {
+		return unavailable
+	}
+	return nil
+}
+
+// replacer is implemented by backends that can replace and delete records;
+// it is used only for short-lived records shared between instances.
+type replacer interface {
+	put(context.Context, string, []byte) error
+	remove(context.Context, string) error
+}
+
+func (m mongoBackend) put(ctx context.Context, id string, data []byte) error {
+	_, e := m.c.ReplaceOne(ctx, bson.M{"_id": id}, record{id, data}, options.Replace().SetUpsert(true))
+	if e != nil {
+		return unavailable
+	}
+	return nil
+}
+func (m mongoBackend) remove(ctx context.Context, id string) error {
+	if _, e := m.c.DeleteOne(ctx, bson.M{"_id": id}); e != nil {
 		return unavailable
 	}
 	return nil
@@ -116,6 +138,28 @@ func (s *Store) Get(ctx context.Context, id string) ([]byte, error) {
 		return nil, unavailable
 	}
 	return plain, nil
+}
+
+// Put replaces a value (for short-lived records shared between instances).
+func (s *Store) Put(ctx context.Context, id string, plain []byte) error {
+	r, ok := s.backend.(replacer)
+	if !ok {
+		return errors.New("secret storage cannot replace records")
+	}
+	nonce := make([]byte, s.aead.NonceSize())
+	if _, e := rand.Read(nonce); e != nil {
+		return unavailable
+	}
+	return r.put(ctx, "value:"+id, s.aead.Seal(nonce, nonce, plain, []byte(id)))
+}
+
+// Delete removes a value; a missing value is not an error.
+func (s *Store) Delete(ctx context.Context, id string) error {
+	r, ok := s.backend.(replacer)
+	if !ok {
+		return errors.New("secret storage cannot delete records")
+	}
+	return r.remove(ctx, "value:"+id)
 }
 
 // Insert never replaces a winner from another process.

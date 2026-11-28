@@ -23,7 +23,7 @@ func (s *Store) blobSizes(ctx context.Context, p string, entries []Entry) (map[s
 	if input.Len() == 0 {
 		return sizes, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, s.commandTimeout(ctx))
 	defer cancel()
 	c := s.command(ctx, p, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)")
 	c.Stdin = strings.NewReader(input.String())

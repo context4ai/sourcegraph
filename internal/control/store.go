@@ -24,6 +24,7 @@ type Store interface {
 }
 type Mongo struct {
 	client     *mongo.Client
+	db         *mongo.Database
 	collection *mongo.Collection
 }
 
@@ -31,13 +32,20 @@ func Connect(ctx context.Context, uri string) (*Mongo, error) {
 	if uri == "" {
 		return nil, errors.New("MongoDB URI is required")
 	}
+	name, err := DatabaseName(uri)
+	if err != nil {
+		return nil, err
+	}
 	type result struct {
 		m *Mongo
 		e error
 	}
 	ch := make(chan result)
 	go func() {
-		o := options.Client().ApplyURI(uri).SetConnectTimeout(2 * time.Second).SetServerSelectionTimeout(3 * time.Second).SetSocketTimeout(5 * time.Second).SetMaxPoolSize(8).SetMinPoolSize(0).SetRetryWrites(false).SetReadPreference(readpref.Primary()).SetWriteConcern(writeconcern.New(writeconcern.WMajority(), writeconcern.WTimeout(5*time.Second)))
+		// Each query reads its repository record (and, on a cache miss, the
+		// caller's token, user and roles); concurrent agent reads must not
+		// queue for a connection or open one per burst: keep a few warm.
+		o := options.Client().ApplyURI(uri).SetConnectTimeout(2 * time.Second).SetServerSelectionTimeout(3 * time.Second).SetSocketTimeout(5 * time.Second).SetMaxPoolSize(32).SetMinPoolSize(4).SetMaxConnIdleTime(10 * time.Minute).SetRetryWrites(false).SetReadPreference(readpref.Primary()).SetWriteConcern(writeconcern.New(writeconcern.WMajority(), writeconcern.WTimeout(5*time.Second)))
 		c, e := mongo.Connect(ctx, o)
 		if e == nil {
 			e = c.Ping(ctx, readpref.Primary())
@@ -55,7 +63,7 @@ func Connect(ctx context.Context, uri string) (*Mongo, error) {
 			return
 		}
 		select {
-		case ch <- result{m: &Mongo{c, c.Database("c4a").Collection("sourcegraph_repositories")}}:
+		case ch <- result{m: &Mongo{c, c.Database(name), c.Database(name).Collection("sourcegraph_repositories")}}:
 		case <-ctx.Done():
 			cc, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
@@ -74,7 +82,7 @@ func (m *Mongo) Get(ctx context.Context, name string) (Repository, error) {
 	var r Repository
 	e := m.collection.FindOne(ctx, bson.M{"_id": ID(name)}).Decode(&r)
 	if errors.Is(e, mongo.ErrNoDocuments) {
-		return r, contract.Fail("REPOSITORY_NOT_FOUND", "Repository is not registered.", 404)
+		return r, contract.NotRegistered()
 	}
 	if e != nil {
 		return r, contract.Fail("CONTROL_STATE_UNAVAILABLE", "Repository state is unavailable.", 503)
@@ -161,7 +169,7 @@ func Mutate(ctx context.Context, s Store, name string, fn func(*Repository) erro
 }
 
 // AuthDatabase shares the existing bounded primary connection; auth uses distinct collections.
-func (m *Mongo) AuthDatabase() *mongo.Database { return m.client.Database("c4a") }
+func (m *Mongo) AuthDatabase() *mongo.Database { return m.db }
 
 // RenewLease has its own CAS counter so heartbeats cannot invalidate a user
 // preview. Both replacement paths check it to prevent stale lease overwrite.
@@ -185,4 +193,31 @@ func RenewLease(ctx context.Context, s Store, name string, job Job, now time.Tim
 		}
 	}
 	return time.Time{}, contract.Fail("REVISION_CONFLICT", "Repository is busy; retry later.", 412)
+}
+
+// ManagesAny reports whether user manages at least one live repository, with
+// the same rule as Repository.IsManager (explicit managers, else the
+// registrant). One indexed query; no cache, so role changes apply at once.
+func (m *Mongo) ManagesAny(ctx context.Context, user string) (bool, error) {
+	filter := bson.M{"deleted": bson.M{"$ne": true}, "$or": bson.A{
+		bson.M{"managers_set": true, "managers": user},
+		bson.M{"managers_set": bson.M{"$ne": true}, "created_by": user},
+	}}
+	err := m.collection.FindOne(ctx, filter, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, nil
+	}
+	if err != nil {
+		return false, contract.Fail("CONTROL_STATE_UNAVAILABLE", "Repository state is unavailable.", 503)
+	}
+	return true, nil
+}
+
+// EnsureManagerIndexes backs ManagesAny.
+func (m *Mongo) EnsureManagerIndexes(ctx context.Context) error {
+	_, err := m.collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "managers", Value: 1}}, Options: options.Index().SetName("managers")},
+		{Keys: bson.D{{Key: "created_by", Value: 1}}, Options: options.Index().SetName("created_by")},
+	})
+	return err
 }

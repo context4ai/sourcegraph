@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/gitstore"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 	"github.com/context4ai/sourcegraph/internal/wasmplugin"
 )
 
@@ -29,9 +31,12 @@ type PluginInfo struct {
 	Issues   []wasmplugin.Issue  `json:"issues,omitempty"`
 }
 type PluginCatalog struct {
-	Commit  string             `json:"commit"`
-	Plugins []PluginInfo       `json:"plugins"`
-	Issues  []wasmplugin.Issue `json:"issues,omitempty"`
+	Commit string `json:"commit"`
+	// ServedHead: the branch's newest head is still being indexed; this is
+	// the catalog of its newest indexed head.
+	ServedHead *contract.ServedHeadView `json:"served_head,omitempty"`
+	Plugins    []PluginInfo             `json:"plugins"`
+	Issues     []wasmplugin.Issue       `json:"issues,omitempty"`
 }
 
 func lockPluginRead(ctx context.Context, mu *sync.RWMutex) error {
@@ -75,6 +80,7 @@ func (s *Service) ReadWithPlugins(ctx context.Context, name string, q contract.R
 		f, e := s.Read(ctx, name, q)
 		return EnhancedRead{Result: f}, e
 	}
+	stagetime.Enter(ctx, "plugin_lock")
 	release, e := s.pluginLease(ctx)
 	if e != nil {
 		return EnhancedRead{}, e
@@ -96,6 +102,7 @@ func (s *Service) ReadManyWithPlugins(ctx context.Context, name, revision string
 		r, e := s.ReadMany(ctx, name, revision, files)
 		return EnhancedRead{Result: r}, e
 	}
+	stagetime.Enter(ctx, "plugin_lock")
 	release, e := s.pluginLease(ctx)
 	if e != nil {
 		return EnhancedRead{}, e
@@ -333,6 +340,19 @@ func (s *Service) DiscoverPlugins(ctx context.Context, name, revision string) (P
 	if e != nil {
 		return out, e
 	}
+	// Discovery reports unready roots as issues, not errors: decide up front
+	// whether a branch's newest head can be scanned here.
+	probes := []string{}
+	for _, root := range pluginRoots(r) {
+		probes = append(probes, path.Join(root, "plugin-probe"))
+	}
+	v = readyFor(r, v, func(at control.Version) error {
+		loaded, e := s.contentRepository(r, at.Commit)
+		if e != nil {
+			return e
+		}
+		return s.contentReady(loaded, at.Commit, probes)
+	})
 	snapshot, err := s.pluginCatalog(ctx, name, v.Commit, r)
 	if err != nil {
 		return out, err
@@ -340,5 +360,6 @@ func (s *Service) DiscoverPlugins(ctx context.Context, name, revision string) (P
 	// Return a copy: callers must not mutate the shared immutable catalog.
 	b, _ := json.Marshal(snapshot.catalog)
 	_ = json.Unmarshal(b, &out)
+	out.ServedHead = v.Served.View()
 	return out, nil
 }

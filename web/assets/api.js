@@ -40,12 +40,15 @@
     DEFAULT_BRANCH_UNDETERMINED: ['无法确定主干，请选择分支或版本', 'Select an explicit branch or revision'],
     DEFAULT_BRANCH_NOT_OBSERVED: ['主干尚未同步，请查看仓库准备进度', 'The default branch has not been synchronized'],
     INDEX_NOT_READY: ['该提交的索引尚未就绪', 'The index for this commit is not ready'],
+    REVISION_NOT_SEARCHABLE: ['该提交还不能搜索：没有索引，文件也不在服务上', 'This commit cannot be searched yet: no index and its files are not on the service'],
+    SEARCH_BUSY: ['扫描文件的搜索当前较忙，请稍后重试', 'File scans are busy. Try again shortly'],
+    REPOSITORY_UNAVAILABLE: ['仓库的本地副本暂时不可用，请稍后重试', 'The repository\'s local copy is temporarily unavailable'],
     REPOSITORY_DISABLED: ['仓库已停用或删除', 'Repository disabled or deleted'],
     REGISTRATION_DISABLED: ['本站只允许管理员登记仓库', 'Only administrators can register repositories on this site'],
     REPOSITORY_MANAGEMENT_DENIED: ['只有这个仓库的管理员或站点管理员可以管理它', 'Only this repository\'s managers or a site administrator can manage it'],
     USER_NOT_FOUND: ['找不到该用户，或该用户已停用', 'User not found or disabled'],
     TOO_MANY_MANAGERS: ['一个仓库最多 50 位管理员', 'A repository can have at most 50 managers'],
-    RATE_LIMITED: ['请求较多，请稍后重试', 'Too many requests. Try again shortly']
+    RATE_LIMITED: ['请求较多，请稍后重试', 'Too many requests. Try again shortly'],
   };
   function message(code, fallback) {
     var en = document.documentElement.lang === 'en';
@@ -93,9 +96,15 @@
     throw new Error('Repository catalog exceeds the browser limit');
   }
   var API = window.API = { request: request, loadSession: loadSession, catalog: catalog, message: message, credentialCodes: ['GIT_AUTH_FAILED', 'GIT_ACCESS_DENIED', 'GIT_REPOSITORY_UNAVAILABLE', 'GIT_CREDENTIAL_UNAVAILABLE', 'GIT_FETCH_FAILED'],
-    credentialLink: function(code) { if (!API.credentialCodes.includes(code)) return ''; var en = document.documentElement.lang === 'en'; return ' <a href="/sourcegraph/user-settings#code-source-tokens" class="underline underline-offset-2 hover:text-ink">' + (en ? 'Open code source tokens' : '去配置代码源令牌') + '</a>'; },
+    // Failures caused by the repository side (access, credentials, the code host) are warnings;
+    // only failures of this service itself are shown in red.
+    accessCodes: ['GIT_AUTH_FAILED', 'GIT_ACCESS_DENIED', 'GIT_REPOSITORY_UNAVAILABLE', 'GIT_CREDENTIAL_UNAVAILABLE', 'GIT_FETCH_FAILED', 'REMOTE_ACCESS_DENIED', 'ACCESS_DENIED', 'INVALID_CREDENTIAL', 'CREDENTIAL_RECONFIGURATION_REQUIRED'],
+    isAccess: function (code) { return API.accessCodes.includes(code); },
+    tone: function (code) { return API.isAccess(code) ? 'text-warn' : 'text-danger'; },
+    credentialLink: function(code) { if (!API.credentialCodes.includes(code)) return ''; var en = document.documentElement.lang === 'en'; return ' <a href="/sourcegraph/user-settings#code-source-tokens" class="underline underline-offset-2 hover:text-ink">' + (en ? 'Open code source access' : '去设置代码源访问') + '</a>'; },
     jobError: function(job) { var code=job.error||""; return message(code, document.documentElement.lang === "en" ? "Task did not complete; retry or inspect service logs" : "任务未完成，请重试或联系维护者查看日志") + (job.recovery_reason ? " · " + message(job.recovery_reason, job.recovery_reason) : "") + " · " + code; }, session: session, policy: policy,
     idempotency: function () { return crypto.randomUUID(); },
     repo: function (repo, signal) { return request('/v1/repo/availability?repo=' + encodeURIComponent(repo), { signal: signal }); } };
+
   API.ready = Promise.all([loadSession(), request('/access-policy').then(function (p) { API.policy = p; }).catch(function (e) { API.policyError = e; })]);
 })();

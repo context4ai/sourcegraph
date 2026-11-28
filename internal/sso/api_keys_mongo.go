@@ -2,6 +2,8 @@ package sso
 
 import (
 	"context"
+	"regexp"
+
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -46,4 +48,41 @@ func (s *MongoStore) FindAPIKey(ctx context.Context, hash string) (APIKey, error
 	var key APIKey
 	err := s.DB.Collection(apiKeyCollection).FindOne(ctx, bson.M{"key_hash": hash}).Decode(&key)
 	return key, authStoreError(err)
+}
+
+func (s *MongoStore) UpdateAPIKeyScope(ctx context.Context, owner, id string, tags []string, excludePublic bool) (bool, error) {
+	set := bson.M{"exclude_public": excludePublic}
+	update := bson.M{"$set": set}
+	if len(tags) > 0 {
+		set["scope_tags"] = tags
+	} else {
+		update["$unset"] = bson.M{"scope_tags": ""}
+	}
+	result, err := s.DB.Collection(apiKeyCollection).UpdateOne(ctx, bson.M{"_id": id, "user_id": owner}, update)
+	if err != nil {
+		return false, authStoreError(err)
+	}
+	return result.MatchedCount > 0, nil
+}
+
+// RenameScopeTag reads the few keys holding the tag and rewrites each scope.
+func (s *MongoStore) RenameScopeTag(ctx context.Context, from, to string, dropFrom bool) (int, error) {
+	pattern := "^" + regexp.QuoteMeta(from) + "$"
+	cursor, err := s.DB.Collection(apiKeyCollection).Find(ctx, bson.M{"scope_tags": bson.M{"$regex": pattern, "$options": "i"}})
+	if err != nil {
+		return 0, authStoreError(err)
+	}
+	var keys []APIKey
+	if err = cursor.All(ctx, &keys); err != nil {
+		return 0, authStoreError(err)
+	}
+	changed := 0
+	for _, k := range keys {
+		tags := RenameScope(k.Tags, from, to, dropFrom)
+		if _, err = s.DB.Collection(apiKeyCollection).UpdateOne(ctx, bson.M{"_id": k.ID}, bson.M{"$set": bson.M{"scope_tags": tags}}); err != nil {
+			return changed, authStoreError(err)
+		}
+		changed++
+	}
+	return changed, nil
 }

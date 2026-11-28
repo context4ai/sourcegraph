@@ -1,4 +1,4 @@
-# Context Source Graph — 插件扩展与使用
+# Sourcegraph — 插件开发参考
 
 > 为 MCP read / read_many 的正文附加业务文本。插件随仓库提交，在相同版本与登记范围内读取文件；正文与补充仅通过标准 content 文本块各交付一次。本文面向 MCP 使用者、查询 Agent 和插件开发者。
 

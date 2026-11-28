@@ -1,9 +1,10 @@
 package service
 
 import (
-	"github.com/context4ai/sourcegraph/internal/control"
 	"testing"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/control"
 )
 
 func TestPrunedCheckPreservesSchedule(t *testing.T) {

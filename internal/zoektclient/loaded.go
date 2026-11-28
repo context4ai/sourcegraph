@@ -16,6 +16,9 @@ func (c *Client) Loaded(ctx context.Context, target Target, shards, documents in
 	if shards < 1 || documents < 0 || target.RepositoryID == 0 || !fullSHA.MatchString(target.Commit) {
 		return false, fail("INVALID_ENGINE_TARGET", "A validated artifact manifest is required.", 500, false)
 	}
+	if c.local != nil {
+		return c.local.loaded(ctx, target.RepositoryID, shards, documents)
+	}
 	body, _ := json.Marshal(map[string]any{"Q": "repo:^" + target.EngineName() + "$", "Opts": map[string]int{"Field": 0}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.endpoint, "search")+"list", bytes.NewReader(body))
 	if err != nil {

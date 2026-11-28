@@ -14,6 +14,7 @@ import (
 
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 )
 
 const Limit = 1000
@@ -26,24 +27,38 @@ type BatchSummary struct {
 }
 
 type Entry struct {
-	Batch             *BatchSummary `json:"batch,omitempty" bson:"batch,omitempty"`
-	ID                string        `json:"id" bson:"id"`
-	Time              time.Time     `json:"time" bson:"time"`
-	Instance          string        `json:"instance" bson:"instance"`
-	RequestID         string        `json:"request_id" bson:"request_id"`
-	Transport         string        `json:"transport" bson:"transport"`
-	Operation         string        `json:"operation" bson:"operation"`
-	Actor             string        `json:"actor" bson:"actor"`
-	Repository        string        `json:"repository" bson:"repository"`
-	DurationMS        int64         `json:"duration_ms" bson:"duration_ms"`
-	Code              string        `json:"code" bson:"code"`
-	Message           string        `json:"message" bson:"message"`
-	Context           string        `json:"context,omitempty" bson:"context"`
-	ContextTruncated  bool          `json:"context_truncated" bson:"context_truncated"`
-	QueryFragment     string        `json:"query_fragment,omitempty" bson:"query_fragment,omitempty"`
-	SuggestedQuery    string        `json:"suggested_query,omitempty" bson:"suggested_query,omitempty"`
-	SuggestionOmitted bool          `json:"suggestion_omitted,omitempty" bson:"suggestion_omitted,omitempty"`
+	Batch      *BatchSummary `json:"batch,omitempty" bson:"batch,omitempty"`
+	ID         string        `json:"id" bson:"id"`
+	Time       time.Time     `json:"time" bson:"time"`
+	Instance   string        `json:"instance" bson:"instance"`
+	RequestID  string        `json:"request_id" bson:"request_id"`
+	Transport  string        `json:"transport" bson:"transport"`
+	Operation  string        `json:"operation" bson:"operation"`
+	Actor      string        `json:"actor" bson:"actor"`
+	Repository string        `json:"repository" bson:"repository"`
+	DurationMS int64         `json:"duration_ms" bson:"duration_ms"`
+	Code       string        `json:"code" bson:"code"`
+	// Level is "warning" for a refusal caused only by the request (see
+	// contract.IsWarning) and "error" otherwise; older entries have none.
+	Level             string `json:"level,omitempty" bson:"level,omitempty"`
+	Message           string `json:"message" bson:"message"`
+	Context           string `json:"context,omitempty" bson:"context"`
+	ContextTruncated  bool   `json:"context_truncated" bson:"context_truncated"`
+	QueryFragment     string `json:"query_fragment,omitempty" bson:"query_fragment,omitempty"`
+	SuggestedQuery    string `json:"suggested_query,omitempty" bson:"suggested_query,omitempty"`
+	SuggestionOmitted bool   `json:"suggestion_omitted,omitempty" bson:"suggestion_omitted,omitempty"`
+	// Stages is where the time went, for a read that was canceled, ran out of
+	// time or took at least SlowQuery; the step it ended in is marked final.
+	Stages []stagetime.Stage `json:"stages,omitempty" bson:"stages,omitempty"`
+	// TotalMS is the request's time from the start of authentication, kept
+	// with Stages; DurationMS covers only the query itself.
+	TotalMS int64 `json:"total_ms,omitempty" bson:"total_ms,omitempty"`
 }
+
+// SlowQuery is the duration from which a failed query keeps its steps and a
+// successful read logs them (slow_query).
+const SlowQuery = time.Second
+
 type Store interface {
 	Append(context.Context, []Entry) error
 	Read(context.Context) ([]Entry, error)
@@ -101,7 +116,16 @@ func (l *Log) record(ctx context.Context, instance, actor, repo, op string, star
 	raw, _ := json.Marshal(input)
 	details := clean(string(raw), 4096)
 	m, _ := ctx.Value(metadataKey{}).(metadata)
-	entry := Entry{Batch: batch, ID: control.NewID(), Time: time.Now().UTC(), Instance: clean(instance, 128), RequestID: clean(m.ID, 128), Transport: clean(m.Transport, 16), Actor: clean(actor, 256), Repository: clean(repo, 512), Operation: op, DurationMS: time.Since(start).Milliseconds(), Code: clean(code, 128), Message: clean(message, 512), Context: details, ContextTruncated: len(raw) > 4096}
+	entry := Entry{Batch: batch, ID: control.NewID(), Time: time.Now().UTC(), Instance: clean(instance, 128), RequestID: clean(m.ID, 128), Transport: clean(m.Transport, 16), Actor: clean(actor, 256), Repository: clean(repo, 512), Operation: op, DurationMS: time.Since(start).Milliseconds(), Code: clean(code, 128), Level: "error", Message: clean(message, 512), Context: details, ContextTruncated: len(raw) > 4096}
+	if ce != nil && contract.IsWarning(ce) {
+		entry.Level = "warning"
+	}
+	// READ_TIMEOUT: a batch read that ran out of time after some items.
+	now := time.Now()
+	if timer := stagetime.From(ctx); timer != nil && (code == "QUERY_CANCELED" || code == "QUERY_TIMEOUT" || code == "READ_TIMEOUT" || stagetime.Elapsed(ctx, start, now) >= SlowQuery) {
+		entry.Stages = timer.Snapshot(now)
+		entry.TotalMS = stagetime.Elapsed(ctx, start, now).Milliseconds()
+	}
 	if ce != nil {
 		entry.QueryFragment = clean(ce.QueryFragment, 512)
 		// A changed or truncated suggestion is not executable recovery guidance.

@@ -200,7 +200,7 @@ func (s *Store) ReadRefObjects(ctx context.Context, dir string, shas []string) (
 	if len(shas) == 0 {
 		return out, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, s.commandTimeout(ctx))
 	defer cancel()
 	command := s.command(ctx, dir, "cat-file", "--batch")
 	var input bytes.Buffer

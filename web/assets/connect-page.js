@@ -152,7 +152,7 @@ function renderSyntax() {
 $('#flow-replay').onclick = () => playFlow();
 document.addEventListener('langchange', () => { renderTools(); renderSyntax(); });
 
-window.ClientPanel.mount($('#client-panel'), {hash: true});
+const panel = window.ClientPanel.mount($('#client-panel'), {hash: true});
 renderTools(); renderSyntax();
 new IntersectionObserver(es => {
   const v = es[0].isIntersecting;
@@ -180,3 +180,49 @@ $('#plugin-demo-modes').querySelectorAll('[data-plugin-mode]').forEach(button =>
 });
 document.addEventListener('langchange', renderPluginDemo);
 renderPluginDemo();
+
+// MCP visibility: without a token, offer to create one; with one, show how many
+// repositories it can query (the signed-in holder's catalog).
+let quickFor;
+// What a token-carrying connection can query: the signed-in user's own scope.
+// A token exists for MCP only once it is in the client configuration, so the
+// panel says so and can fill the MCP configuration above with it.
+async function renderQuick() {
+  const box = $('#visibility-quick'), u = A.user(), owner = u ? u.id : '';
+  if (!box || owner === quickFor) return;
+  quickFor = owner;
+  const noToken = () => {
+    box.innerHTML = '<p class="text-[13px] text-muted">' + t('你还没有 API Token：MCP 和命令行只能查询公开仓库。', 'You have no API Token yet: MCP and the command line can query public repositories only.') + '</p>' +
+      '<div class="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2"><a href="/sourcegraph/user-settings#api-tokens" class="inline-block rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90">' + t('创建 Token', 'Create token') + '</a>' +
+      '<span class="text-[12.5px] text-muted">' + t('或在命令行运行 ', 'or run ') + '<code class="font-mono">sourcegraph login</code></span></div>';
+  };
+  if (!u) {
+    box.innerHTML = '<p class="text-[13px] text-muted">' + t('登录后，这里显示带 Token 接入时可查询的仓库数量。未登录时，MCP 和命令行只能查询公开仓库。', 'Sign in to see how many repositories a connection with your token can query. Without a token, MCP and the command line query public repositories only.') + '</p>';
+    return;
+  }
+  try {
+    const keys = await API.request('/auth/api-keys?limit=100');
+    if (quickFor !== owner) return;
+    const live = (keys.items || []).filter(k => !(k.expires_at && Date.parse(k.expires_at) <= Date.now()));
+    if (!live.length) return noToken();
+    const rows = await API.catalog();
+    if (quickFor !== owner) return;
+    box.innerHTML = '<p class="text-[13px] text-muted">' + t('带你的 Token 接入时可查询', 'With your token, a connection can query') + '</p>' +
+      '<p class="mt-2 flex items-baseline gap-2"><a href="/sourcegraph/repos" class="font-display text-[36px] leading-none underline-offset-4 hover:underline">' + rows.length + '</a><span class="text-[13px] text-muted">' + t('个仓库', rows.length === 1 ? 'repository' : 'repositories') + '</span></p>' +
+      '<p class="mt-4 text-[13px] text-muted">' + t('你有 ' + live.length + ' 个有效 Token（含命令行登录生成的）：', 'You have ' + live.length + ' valid token' + (live.length === 1 ? '' : 's') + ' (including command-line sign-ins): ') + esc(live.slice(0, 3).map(k => k.name).join('、')) + (live.length > 3 ? t(' 等', ' and more') : '') + '</p>' +
+      '<p class="mt-1 text-[13px] text-muted">' + t('Token 只有写进 MCP 客户端配置后，MCP 才以你的身份访问。', 'MCP acts as you only once a token is in the MCP client configuration.') + '</p>' +
+      '<button id="fill-mcp" type="button" class="mt-4 rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90">' + t('填入 MCP 配置', 'Fill in the MCP configuration') + '</button>';
+    $('#fill-mcp').onclick = () => {
+      panel.select('mcp');
+      const box = document.getElementById('with-token');
+      if (box && !box.checked) { box.checked = true; box.dispatchEvent(new Event('change')); }
+      document.getElementById('client-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+  } catch (e) {
+    quickFor = undefined;
+    box.innerHTML = '<p class="text-[13px] text-danger">' + esc(API.message(e.code, t('暂时无法读取 Token 和仓库，请稍后刷新', 'Cannot load tokens and repositories right now; refresh later'))) + '</p>';
+  }
+}
+document.addEventListener('app:auth', renderQuick);
+document.addEventListener('langchange', () => { quickFor = undefined; renderQuick(); });
+API.ready.then(renderQuick);

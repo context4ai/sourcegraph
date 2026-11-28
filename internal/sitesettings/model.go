@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/context4ai/sourcegraph/internal/codesources"
@@ -16,6 +19,9 @@ const (
 	RepositoryDefaultsName = "repository_defaults"
 	AccessName             = "access"
 	CodeSourceName         = "code_source"
+	AppearanceName         = "appearance"
+	GitHubProxyName        = "github_proxy"
+	StorageName            = "storage"
 	Collection             = "sourcegraph_site_settings"
 	// JSON consumers must be able to round-trip revisions exactly.
 	maxRevision int64 = 9007199254740991
@@ -48,6 +54,80 @@ type CodeSource struct {
 	Host     string `json:"host"`
 	Username string `json:"username"`
 }
+
+// Appearance: the site name shown in the page header; empty shows "Sourcegraph".
+type Appearance struct {
+	SiteName string `json:"site_name"`
+}
+type AppearanceSection struct {
+	Metadata
+	Values Appearance `json:"values"`
+}
+
+// GitHubProxy: proxy environment for Git commands of GitHub repositories
+// (sites that cannot reach GitHub directly). Off by default.
+type GitHubProxy struct {
+	Enabled bool   `json:"enabled"`
+	Env     string `json:"env"`
+}
+
+// Storage: the capacity allocated to this service on its shared storage. The
+// file system may report a far larger nominal size (network storage), so the
+// allocation is configured; it bounds the global write guard and is shown on
+// the operations page.
+type Storage struct {
+	CapacityGiB int64 `json:"capacity_gib"`
+}
+
+// DefaultStorageCapacityGiB is the allocation when none is configured (10 T).
+const DefaultStorageCapacityGiB = 10000
+
+type StorageSection struct {
+	Metadata
+	Values Storage `json:"values"`
+}
+
+type GitHubProxySection struct {
+	Metadata
+	Values GitHubProxy `json:"values"`
+}
+
+// DefaultGitHubProxyEnv is the proxy filled in before an administrator sets
+// one: none.
+const DefaultGitHubProxyEnv = ""
+
+var proxyKeys = map[string]bool{"http_proxy": true, "https_proxy": true, "all_proxy": true, "no_proxy": true}
+
+// ParseProxyEnv reads KEY=VALUE lines (an optional "export " prefix, blank
+// lines and # comments allowed) and returns the environment for Git, each key
+// in lower and upper case.
+func ParseProxyEnv(text string) ([]string, error) {
+	var env []string
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if len(text) > 4096 || len(lines) > 20 {
+		return nil, errors.New("at most 20 lines and 4096 characters")
+	}
+	for n, line := range lines {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		key, value = strings.ToLower(strings.TrimSpace(key)), strings.Trim(strings.TrimSpace(value), `"'`)
+		if !ok || !proxyKeys[key] || value == "" || strings.ContainsAny(value, " \t") {
+			return nil, fmt.Errorf("line %d: use http_proxy, https_proxy, all_proxy or no_proxy=VALUE", n+1)
+		}
+		if key != "no_proxy" {
+			u, err := url.Parse(value)
+			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
+				return nil, fmt.Errorf("line %d: %s must be an http, https or socks5 URL", n+1, key)
+			}
+		}
+		env = append(env, key+"="+value, strings.ToUpper(key)+"="+value)
+	}
+	return env, nil
+}
+
 type Metadata struct {
 	Revision  int64     `json:"revision"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -66,9 +146,12 @@ type CodeSourceSection struct {
 	Values CodeSource `json:"values"`
 }
 type Snapshot struct {
-	RepositoryDefaults RepositorySection `json:"repository_defaults"`
-	Access             AccessSection     `json:"access"`
-	CodeSource         CodeSourceSection `json:"code_source"`
+	RepositoryDefaults RepositorySection  `json:"repository_defaults"`
+	Access             AccessSection      `json:"access"`
+	CodeSource         CodeSourceSection  `json:"code_source"`
+	Appearance         AppearanceSection  `json:"appearance"`
+	GitHubProxy        GitHubProxySection `json:"github_proxy"`
+	Storage            StorageSection     `json:"storage"`
 }
 
 // Record is one CAS-protected section. Values contain validated JSON scalars only.
@@ -89,7 +172,7 @@ type Store interface {
 }
 
 func validSection(section string) bool {
-	return section == RepositoryDefaultsName || section == AccessName || section == CodeSourceName
+	return section == RepositoryDefaultsName || section == AccessName || section == CodeSourceName || section == AppearanceName || section == GitHubProxyName || section == StorageName
 }
 
 func decodeValues(section string, data []byte) (map[string]any, error) {
@@ -131,6 +214,36 @@ func decodeValues(section string, data []byte) (map[string]any, error) {
 		}
 		host, _ := codesources.NormalizeHost(v.Host)
 		return map[string]any{"name": v.Name, "host": host, "username": v.Username}, nil
+	case AppearanceName:
+		var v Appearance
+		if contract.DecodeObject(data, &v) != nil || len([]rune(strings.TrimSpace(v.SiteName))) > 40 {
+			return nil, contract.Fail("INVALID_SETTINGS", "Provide site_name as a string of at most 40 characters (empty shows Sourcegraph).", 400)
+		}
+		return map[string]any{"site_name": strings.TrimSpace(v.SiteName)}, nil
+	case GitHubProxyName:
+		var input struct {
+			Enabled *bool   `json:"enabled"`
+			Env     *string `json:"env"`
+		}
+		if contract.DecodeObject(data, &input) != nil || input.Enabled == nil || input.Env == nil {
+			return nil, contract.Fail("INVALID_SETTINGS", "Provide enabled (boolean) and env (proxy lines).", 400)
+		}
+		env := strings.TrimSpace(*input.Env)
+		if _, err := ParseProxyEnv(env); err != nil {
+			return nil, contract.Fail("INVALID_SETTINGS", "Proxy lines: "+err.Error()+".", 400)
+		}
+		if *input.Enabled && env == "" {
+			return nil, contract.Fail("INVALID_SETTINGS", "Enter the proxy lines before enabling the proxy.", 400)
+		}
+		return map[string]any{"enabled": *input.Enabled, "env": env}, nil
+	case StorageName:
+		var input struct {
+			CapacityGiB *int64 `json:"capacity_gib"`
+		}
+		if contract.DecodeObject(data, &input) != nil || input.CapacityGiB == nil || *input.CapacityGiB < 1 || *input.CapacityGiB > 1<<30 {
+			return nil, contract.Fail("INVALID_SETTINGS", "Provide capacity_gib as a whole number of GiB, at least 1.", 400)
+		}
+		return map[string]any{"capacity_gib": *input.CapacityGiB}, nil
 	default:
 		return nil, contract.Fail("SETTINGS_SECTION_NOT_FOUND", "Unknown settings section.", 404)
 	}
@@ -144,6 +257,12 @@ func assign(out *Snapshot, section string, meta Metadata, values map[string]any)
 		out.Access = AccessSection{Metadata: meta, Values: Access{PublicRead: values["public_read"].(bool), AllowRegistration: values["allow_registration"].(bool), RegistrationNoticeZH: values["registration_notice_zh"].(string), RegistrationNoticeEN: values["registration_notice_en"].(string), AllowUserRepositories: values["allow_user_repositories"].(bool)}}
 	case CodeSourceName:
 		out.CodeSource = CodeSourceSection{Metadata: meta, Values: CodeSource{values["name"].(string), values["host"].(string), values["username"].(string)}}
+	case AppearanceName:
+		out.Appearance = AppearanceSection{Metadata: meta, Values: Appearance{values["site_name"].(string)}}
+	case GitHubProxyName:
+		out.GitHubProxy = GitHubProxySection{Metadata: meta, Values: GitHubProxy{values["enabled"].(bool), values["env"].(string)}}
+	case StorageName:
+		out.Storage = StorageSection{Metadata: meta, Values: Storage{values["capacity_gib"].(int64)}}
 	}
 }
 
@@ -165,7 +284,15 @@ func snapshot(records []Record) (Snapshot, error) {
 		}
 		assign(&out, r.Name, Metadata{r.Revision, r.UpdatedAt, r.UpdatedBy}, values)
 	}
-	if len(seen) != 3 {
+	// The three original sections are required; later ones are optional so a
+	// database written before they existed still loads (defaults).
+	if !seen[GitHubProxyName] {
+		out.GitHubProxy.Values = GitHubProxy{Enabled: false, Env: DefaultGitHubProxyEnv}
+	}
+	if !seen[StorageName] {
+		out.Storage.Values = Storage{CapacityGiB: DefaultStorageCapacityGiB}
+	}
+	if !seen[RepositoryDefaultsName] || !seen[AccessName] || !seen[CodeSourceName] {
 		return out, errors.New("site settings sections are incomplete")
 	}
 	return out, nil

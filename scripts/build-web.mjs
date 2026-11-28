@@ -30,6 +30,10 @@ for (const name of readdirSync(target).filter(n => n.endsWith('.html'))) {
     .replace(/<script src="assets\/(?:tw-config|data|search)\.js[^\"]*"><\/script>\s*/g, '')
     .replace('<head>', '<head>\n  <base href="/sourcegraph/">\n  <script src="assets/deployment.js"></script>\n  <script src="assets/theme.js"></script>\n  <script src="assets/api.js"></script>\n  <link rel="stylesheet" href="assets/styles.css">')
     .replace(/((?:src|href)="assets\/[^"?]+)(?:\?[^\"]*)?"/g, '$1?v=' + version + '"');
+  // Deployment names in static markup (config/deployment.json).
+  const escHTML = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  html = html.split('{{brand}}').join(escHTML(deployment.brand || 'Sourcegraph'));
+  if (/\{\{[a-z_.]+\}\}/.test(html)) throw new Error('Unknown deployment placeholder in ' + name);
   if (/window\.DEMO|window\.Search/.test(html)) throw new Error('Mock data dependency remains in ' + name);
   writeFileSync(path, html);
 }

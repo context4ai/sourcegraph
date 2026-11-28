@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,6 +32,9 @@ type FetchOptions struct {
 	Branches     []string
 	MinFreeBytes uint64
 	Timeout      time.Duration
+	// ProxyEnv (http_proxy=… lines) applies to this repository's remote Git
+	// commands only, e.g. GitHub from a site without direct access.
+	ProxyEnv []string
 }
 type Commit struct {
 	SHA           string
@@ -85,30 +91,11 @@ func (s *Store) fetch(ctx context.Context, repo string, o FetchOptions, selected
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return err
 	}
-	real, err := filepath.EvalSymlinks(filepath.Dir(p))
-	if err != nil || real != filepath.Dir(p) {
-		return errors.New("unsafe repository parent")
-	}
-	fd, err := syscall.Open(filepath.Join(real, "fetch.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	unlock, err := lockGitWrites(ctx, p)
 	if err != nil {
 		return err
 	}
-	defer syscall.Close(fd)
-	for {
-		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if err != syscall.EWOULDBLOCK {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	defer syscall.Flock(fd, syscall.LOCK_UN)
+	defer unlock()
 	if o.CheckGrowth != nil {
 		if err = o.CheckGrowth(); err != nil {
 			return err
@@ -128,6 +115,7 @@ func (s *Store) fetch(ctx context.Context, repo string, o FetchOptions, selected
 	if _, err = s.repoPath(repo); err != nil {
 		return err
 	}
+	removeStaleLocks(p, o.Timeout+time.Minute)
 	remote := remoteURL(repo, o.Host)
 	if o.DefaultBranch {
 		branch, err := s.discoverDefaultBranch(ctx, p, remote, o)
@@ -171,49 +159,33 @@ func (s *Store) fetch(ctx context.Context, repo string, o FetchOptions, selected
 			args = append(args, "+refs/heads/"+b+":refs/heads/"+b)
 		}
 	}
-	command := s.command(ctx, p, args...)
-	command.Env = append(command.Env, credentialEnv(remote, o)...)
-	command.Stdout = io.Discard
-	diagnostic := &prefixTrace{limit: 64 << 10}
-	command.Stderr = diagnostic
-	done := make(chan struct{})
-	var capacity error
-	go func() {
-		defer close(done)
-		t := time.NewTicker(time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if o.CheckGrowth != nil {
-					if e := o.CheckGrowth(); e != nil {
-						capacity = e
-						cancel()
-						return
-					}
-				}
-				if e := checkFree(s.root, o.MinFreeBytes); e != nil {
-					capacity = e
-					cancel()
-					return
-				}
-			}
+	// A local copy missing objects of a commit it still advertises makes the
+	// code host skip them, so every fetch fails the same way. Fetch once more
+	// without negotiation (--refetch): the host sends the complete snapshot and
+	// the copy repairs itself.
+	for attempt := 0; ; attempt++ {
+		runArgs := args
+		if attempt > 0 {
+			runArgs = append(append([]string(nil), args...), "--refetch")
 		}
-	}()
-	err = command.Run()
-	contextErr := ctx.Err()
-	cancel()
-	<-done
-	if capacity != nil {
-		return capacity
-	}
-	if contextErr != nil {
-		return contextErr
-	}
-	if err != nil {
-		return remoteFailure(diagnostic.String(), "GIT_FETCH_FAILED", "Git fetch failed; check access and connectivity.")
+		diagnostic, capacity, err := s.runFetch(ctx, p, runArgs, credentialEnv(remote, o), o)
+		if capacity != nil {
+			return capacity
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			if attempt > 0 {
+				slog.Warn("git_local_objects_repaired", "repo", repo)
+			}
+			break
+		}
+		if attempt == 0 && missingLocalObjects(diagnostic) {
+			slog.Warn("git_local_objects_missing", "repo", repo, "detail", diagnosticTail(diagnostic))
+			continue
+		}
+		return remoteFailure(diagnostic, "GIT_FETCH_FAILED", "Git fetch failed; check access and connectivity.")
 	}
 	if o.CheckGrowth != nil {
 		if err = o.CheckGrowth(); err != nil {
@@ -222,15 +194,78 @@ func (s *Store) fetch(ctx context.Context, repo string, o FetchOptions, selected
 	}
 	return checkFree(s.root, o.MinFreeBytes)
 }
-func checkFree(root string, min uint64) error {
+
+// VolumeSpace reports the size, the space available to the service and the
+// used space of the volume holding path, as df counts them: fragment units,
+// used = total − free blocks (the root reserve is neither used nor available
+// to the service). It never underflows when a network or quota file system
+// reports more free than total blocks.
+func VolumeSpace(path string) (total, free, used uint64, err error) {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(root, &st); err != nil {
+	if err = syscall.Statfs(path, &st); err != nil {
+		return 0, 0, 0, err
+	}
+	unit := uint64(st.Frsize)
+	if unit == 0 {
+		unit = uint64(st.Bsize)
+	}
+	total, free = uint64(st.Blocks)*unit, uint64(st.Bavail)*unit
+	if st.Blocks > st.Bfree {
+		used = uint64(st.Blocks-st.Bfree) * unit
+	}
+	return total, free, used, nil
+}
+
+func checkFree(root string, min uint64) error {
+	_, free, used, err := VolumeSpace(root)
+	if err != nil {
 		return err
 	}
-	if uint64(st.Bavail)*uint64(st.Bsize) < min {
+	available := free
+	// Network storage may report a nominal size far above what this service
+	// is allocated: the configured allocation bounds writes as well.
+	capacity := uint64(0)
+	if read := storageCapacity.Load(); read != nil {
+		capacity = (*read)()
+	}
+	if capacity > 0 {
+		allowed := uint64(0)
+		if capacity > used {
+			allowed = capacity - used
+		}
+		available = min64(available, allowed)
+	}
+	if available < min {
+		if last := lastStorageWarning.Load(); time.Now().Unix()-last >= 60 && lastStorageWarning.CompareAndSwap(last, time.Now().Unix()) {
+			slog.Warn("insufficient_storage", "statfs_free", free, "volume_used", used, "configured_capacity", capacity, "reserve", min)
+		}
 		return contract.Fail("INSUFFICIENT_STORAGE", "Available disk space is below the preparation reserve.", 503)
 	}
 	return nil
+}
+
+func min64(a, b uint64) uint64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// storageCapacity reads the storage allocated to the service (0: none
+// configured); lastStorageWarning rate-limits the refusal log to one a minute.
+var (
+	storageCapacity    atomic.Pointer[func() uint64]
+	lastStorageWarning atomic.Int64
+)
+
+// SetStorageCapacity makes every free-space check also respect the storage
+// allocated to the service: available = min(free, allocation − volume used).
+func SetStorageCapacity(read func() uint64) {
+	if read == nil {
+		storageCapacity.Store(nil)
+		return
+	}
+	storageCapacity.Store(&read)
 }
 
 // History returns the retained first-parent commits plus the tip. More than the
@@ -278,4 +313,83 @@ func (s *Store) History(ctx context.Context, repo, branch string, days, count in
 		return nil, contract.Fail("HISTORY_SCAN_LIMIT", "History exceeds the bounded scan; narrow the retention policy or use a count.", 422)
 	}
 	return result, nil
+}
+
+// runFetch runs one fetch, watching the storage budget and free space; it
+// returns Git's diagnostic, a capacity refusal, and the command's error.
+func (s *Store) runFetch(parent context.Context, p string, args, env []string, o FetchOptions) (string, error, error) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	command := s.command(ctx, p, args...)
+	command.Env = append(command.Env, env...)
+	command.Stdout = io.Discard
+	diagnostic := &prefixTrace{limit: 64 << 10}
+	command.Stderr = diagnostic
+	done := make(chan struct{})
+	var capacity error
+	go func() {
+		defer close(done)
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if o.CheckGrowth != nil {
+					if e := o.CheckGrowth(); e != nil {
+						capacity = e
+						cancel()
+						return
+					}
+				}
+				if e := checkFree(s.root, o.MinFreeBytes); e != nil {
+					capacity = e
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err := command.Run()
+	NotePeak(ctx, command.ProcessState)
+	cancel()
+	<-done
+	return diagnostic.String(), capacity, err
+}
+
+// missingLocalObjects reports Git's complaints about objects the local copy
+// should have but lacks (as opposed to network or access failures).
+var missingObjectPattern = regexp.MustCompile(`(?i)missing (blob|tree|commit|tag) object|did not send all necessary objects|object [0-9a-f]{40} is missing|unable to read [0-9a-f]{40}|bad object [0-9a-f]{40}|could not read object`)
+
+func missingLocalObjects(diagnostic string) bool { return missingObjectPattern.MatchString(diagnostic) }
+
+// lockGitWrites serializes the writers of one Git directory on this host:
+// fetches and snapshot collection (which rewrites refs, the shallow list and
+// packs) must never interleave.
+func lockGitWrites(ctx context.Context, p string) (func(), error) {
+	real, err := filepath.EvalSymlinks(filepath.Dir(p))
+	if err != nil || real != filepath.Dir(p) {
+		return nil, errors.New("unsafe repository parent")
+	}
+	fd, err := syscall.Open(filepath.Join(real, "fetch.lock"), syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { syscall.Flock(fd, syscall.LOCK_UN); syscall.Close(fd) }, nil
+		}
+		if err != syscall.EWOULDBLOCK {
+			syscall.Close(fd)
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			syscall.Close(fd)
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

@@ -33,6 +33,12 @@ type Defaults struct {
 	CodeSourceAliases map[string]string `json:"code_source_aliases"`
 	ExampleRepo       string            `json:"example_repo"`
 	PublicURL         string            `json:"public_url"`
+	// The website's sites; the rest of the profile is read by the website and
+	// the CLI build.
+	Sites []struct {
+		ID  string `json:"id"`
+		URL string `json:"url"`
+	} `json:"sites"`
 }
 
 func Load() Defaults {

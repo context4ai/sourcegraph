@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "format": "gofmt -w cmd internal",
-    "check": "make check && bun run check:web",
+    "check": "make check && bun run check:web && node scripts/sync-deployment.mjs --check",
     "build": "bash build.sh local",
     "verify": "bun run check && bun run build",
     "build:release": "bash build.sh release",

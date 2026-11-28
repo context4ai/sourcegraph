@@ -1,13 +1,17 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,10 +22,12 @@ import (
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/identity"
 	"github.com/context4ai/sourcegraph/internal/mcpserver"
+	"github.com/context4ai/sourcegraph/internal/publicsite"
 	"github.com/context4ai/sourcegraph/internal/querylog"
 	"github.com/context4ai/sourcegraph/internal/service"
 	"github.com/context4ai/sourcegraph/internal/sitesettings"
 	"github.com/context4ai/sourcegraph/internal/sso"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 	"github.com/context4ai/sourcegraph/internal/webui"
 )
 
@@ -37,23 +43,92 @@ func RuntimeWithBootstrap(c config.Config, log *slog.Logger, s *service.Service,
 	return runtime(c, log, s, token, settings, bootstrap)
 }
 func runtime(c config.Config, log *slog.Logger, s *service.Service, token string, settings *sitesettings.Service, bootstrap *sso.Bootstrap, auth ...*sso.Handler) http.Handler {
-	fallback := New(c, log)
+	if s != nil {
+		syncSummary = s.SyncSummary
+		// Messages to callers who cannot see a repository name its managers.
+		s.ManagerNames = func(ctx context.Context, ids []string) []string {
+			var h *sso.Handler
+			if len(auth) > 0 {
+				h = auth[0]
+			}
+			if bootstrap != nil {
+				h = bootstrap.Current()
+			}
+			if h == nil {
+				return nil
+			}
+			return displayNames(h.People(ctx, ids))
+		}
+	}
+	fallback := foundation(c, log)
 	limits := &websiteLimits{}
-	mcpserver.ConfigureListener(c.ListenHost)
+	proxies := c.TrustedProxies()
+	mcpserver.ConfigureListener(c.ListenHost, c.Proxied)
 	mcpHandler := mcpserver.New(s)
 	// Discovery routing hides prepare from tokens that cannot use it; this guard
 	// still checks each call's repository and bounds the rate per token.
-	personalMCP := mcpserver.NewWithPrepareAuthorization(s, func(ctx context.Context, repo string) error {
+	personalMCP := mcpserver.NewWithPrepareAuthorization(s, func(ctx context.Context, repo string) (context.Context, error) {
+		ctx, err := recheck(ctx)
+		if err != nil {
+			return ctx, err
+		}
 		if err := s.AuthorizePrepare(ctx, repo); err != nil {
-			return err
+			return ctx, err
 		}
 		if !limits.allow(identity.Actor(ctx), "prepare", 10, 60) {
-			return contract.Fail("RATE_LIMITED", "Retry preparation after one minute.", 429)
+			return ctx, contract.Fail("RATE_LIMITED", "Retry preparation after one minute.", 429)
 		}
-		return nil
+		return ctx, nil
 	})
 	preparers := &preparerCache{}
 	readOnlyMCP := mcpserver.NewReadOnly(s)
+	// Authenticated MCP callers also get the management tools, which call
+	// this site's own API (self) with the caller's Authorization header.
+	var self http.Handler
+	managedMCP := mcpserver.NewManaged(s, func(ctx context.Context, repo string) (context.Context, error) {
+		ctx, err := recheck(ctx)
+		if err != nil {
+			return ctx, err
+		}
+		if err := s.AuthorizePrepare(ctx, repo); err != nil {
+			return ctx, err
+		}
+		if !identity.IsAdmin(ctx) && !limits.allow(identity.Actor(ctx), "prepare", 10, 60) {
+			return ctx, contract.Fail("RATE_LIMITED", "Retry preparation after one minute.", 429)
+		}
+		return ctx, nil
+	}, func(ctx context.Context, auth, method, path string, query url.Values, body any, headers map[string]string) (int, []byte) {
+		if c.ReadOnly && method != "GET" {
+			// The freeze wraps the site outside this handler; apply it here too.
+			return 503, []byte(`{"Error":"This site is read-only while it moves to its new address; changes are not accepted here.","Meta":{"Code":"SITE_FROZEN","Status":"error"}}`)
+		}
+		var reader io.Reader = http.NoBody
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		}
+		target := "http://internal" + Prefix + path
+		if len(query) > 0 {
+			target += "?" + query.Encode()
+		}
+		req, err := http.NewRequestWithContext(ctx, method, target, reader)
+		if err != nil {
+			return 400, []byte(`{"error":"INVALID_REQUEST"}`)
+		}
+		req.RemoteAddr = "127.0.0.1:0"
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		self.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	})
 
 	expected := sha256.Sum256([]byte(token))
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -69,15 +144,22 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		if bootstrap != nil {
 			browserAuth = bootstrap.Current()
 		}
+		if cliLoginRoute(r.URL.Path) {
+			// Starting a sign-in is anonymous; bound how often one client may.
+			if r.URL.Path == cliLoginStart && !limits.allow(anonymousActor(r, proxies), "cli-login", 10, 3000) {
+				w.Header().Set("Retry-After", "60")
+				writeError(w, "", 429, "RATE_LIMITED", "Too many sign-in requests; retry after one minute.")
+				return
+			}
+			cliLogin{s: s, auth: browserAuth, requester: clientAddress(r, proxies...)}.serve(w, r)
+			return
+		}
 		if credentialRoute(r.URL.Path) {
 			if browserAuth == nil {
 				writeError(w, "", 401, "AUTHENTICATION_REQUIRED", "Sign in to manage code-service credentials.")
 				return
 			}
-			if _, present := r.Header["Authorization"]; present {
-				writeError(w, "", 403, "ACCESS_DENIED", "Use a browser session.")
-				return
-			}
+			// A browser session, or a personal API token acting as its owner.
 			global := globalCredentialRoute(r.URL.Path)
 			authenticated, ok := browserAuth.Authorize(w, r, global)
 			if !ok {
@@ -92,10 +174,7 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		}
 		if r.URL.Path == sitesettings.PublicPath || r.URL.Path == sitesettings.AdminPath || strings.HasPrefix(r.URL.Path, sitesettings.AdminPath+"/") {
 			if r.URL.Path != sitesettings.PublicPath {
-				if _, present := r.Header["Authorization"]; present {
-					writeError(w, "", 403, "ACCESS_DENIED", "Site administration requires a browser session without an Authorization header.")
-					return
-				}
+				// An administrator's browser session or personal API token.
 				if browserAuth == nil {
 					writeError(w, "", 401, "AUTHENTICATION_REQUIRED", "Administrator login is required.")
 					return
@@ -157,6 +236,10 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			return
 		}
 		if r.URL.Path == Prefix+"/readyz" && r.Method == "GET" {
+			if s.Draining() {
+				writeError(w, "", 503, "DRAINING", "Instance is stopping.")
+				return
+			}
 			_, e := s.Catalog(r.Context(), "")
 			if e != nil {
 				writeError(w, "", 503, "CONTROL_STATE_UNAVAILABLE", "Control store unavailable.")
@@ -179,13 +262,17 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		w = recorded
 		status := 200
 		defer func() {
-			log.Info("request", "request_id", id, "method", r.Method, "status", recorded.status, "duration_ms", time.Since(started).Milliseconds())
+			log.Info("request", "request_id", id, "route", routeClass(r.URL.Path), "method", r.Method, "status", recorded.status, "duration_ms", time.Since(started).Milliseconds())
 		}()
 		transport := "http"
 		if r.URL.Path == Prefix+"/mcp" {
 			transport = "mcp"
 		}
 		r = r.WithContext(querylog.WithRequest(r.Context(), id, transport))
+		if transport == "mcp" || retrievalRoute(r) {
+			// Reads report their steps from here, authentication included.
+			r = r.WithContext(stagetime.With(r.Context(), stagetime.New(started, "auth")))
+		}
 		supplied := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		hash := sha256.Sum256([]byte(supplied))
 		bearer := len(token) >= 32 && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") && subtle.ConstantTimeCompare(hash[:], expected[:]) == 1
@@ -193,12 +280,25 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		personal := false
 		if !bearer && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer sgk_") && browserAuth != nil {
 			var ok bool
-			r, ok = browserAuth.AuthorizeAPIKey(w, r)
+			if r.URL.Path == Prefix+"/mcp" {
+				// Retrieval tools reuse a recent authentication; prepare checks
+				// again and management tools call the API, which checks live.
+				r, ok = browserAuth.AuthorizeAPIKeyForQuery(w, r)
+				if ok {
+					auth, header := browserAuth, r.Header.Get("Authorization")
+					r = r.WithContext(withRecheck(r.Context(), func(ctx context.Context) (context.Context, error) { return auth.RecheckAPIKey(ctx, header) }))
+				}
+			} else if retrievalRoute(r) {
+				r, ok = browserAuth.AuthorizeAPIKeyForQuery(w, r)
+			} else {
+				r, ok = browserAuth.AuthorizeAPIKey(w, r)
+			}
 			if !ok {
 				return
 			}
-			if r.URL.Path != Prefix+"/mcp" && !publicRead(r) && !(r.Method == "POST" && r.URL.Path == Prefix+"/api/admin/v1/repo/prepare") {
-				writeError(w, id, 403, "ACCESS_DENIED", "Personal API tokens can read and prepare indexes only.")
+			// The token acts as its owner: the same gate a session passes.
+			if strings.HasPrefix(r.URL.Path, Prefix+"/api/admin/") && !publicRead(r) && !delegatedRoute(r) && !identity.IsAdmin(r.Context()) {
+				writeError(w, id, 403, "ACCESS_DENIED", "Administrator permission is required.")
 				return
 			}
 			personal = true
@@ -211,21 +311,29 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			public := c.WebsitePublicRead && (publicRead(r) || r.URL.Path == Prefix+"/mcp" || (c.WebsitePublicPrepare && r.Method == "POST" && r.URL.Path == Prefix+"/api/admin/v1/repo/prepare"))
 			if public && browserAuth != nil && browserAuth.HasSession(r) && browserAuth.UseSession(w, r) && r.URL.Path != Prefix+"/mcp" {
 				var ok bool
-				r, ok = browserAuth.Authorize(w, r, false)
+				if retrievalRoute(r) {
+					r, ok = browserAuth.AuthorizeForQuery(w, r)
+				} else {
+					r, ok = browserAuth.Authorize(w, r, false)
+				}
 				if !ok {
 					return
 				}
 			} else if public {
 				anonymous = true
-				if !limits.allow(anonymousActor(r), "read", 1200, 3000) {
+				if !limits.allow(anonymousActor(r, proxies), "read", 1200, 3000) {
 					w.Header().Set("Retry-After", "60")
 					writeError(w, id, 429, "RATE_LIMITED", "Request rate limit reached; retry after one minute.")
 					return
 				}
-				r = r.WithContext(identity.WithAnonymous(r.Context(), anonymousActor(r)))
+				r = r.WithContext(identity.WithAnonymous(r.Context(), anonymousActor(r, proxies)))
 			} else if browserAuth != nil && r.URL.Path != Prefix+"/mcp" {
 				var ok bool
-				r, ok = browserAuth.Authorize(w, r, strings.HasPrefix(r.URL.Path, Prefix+"/api/admin/") && !publicRead(r) && !delegatedRoute(r))
+				if retrievalRoute(r) {
+					r, ok = browserAuth.AuthorizeForQuery(w, r)
+				} else {
+					r, ok = browserAuth.Authorize(w, r, strings.HasPrefix(r.URL.Path, Prefix+"/api/admin/") && !publicRead(r) && !delegatedRoute(r))
+				}
 				if !ok {
 					return
 				}
@@ -237,9 +345,21 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		if bearer {
 			r = r.WithContext(identity.WithAdmin(r.Context()))
 		}
+		stagetime.Enter(r.Context(), "dispatch")
+		{
+			// Links in messages point at the site this request came in on.
+			site := publicsite.Base(r)
+			if browserAuth != nil {
+				site = browserAuth.SiteURL(r)
+			}
+			origin := strings.TrimSuffix(site, publicsite.Base(r))
+			r = r.WithContext(service.WithSiteURL(r.Context(), origin+publicsite.External(r, Prefix)))
+		}
 		if r.URL.Path == Prefix+"/mcp" {
 			r.Body = http.MaxBytesReader(w, r.Body, c.MaxBodyBytes)
-			if personal && preparers.allowed(r.Context(), s) {
+			if personal && r.URL.Query().Get("tools") != "read" {
+				managedMCP.ServeHTTP(w, r)
+			} else if personal && preparers.allowed(r.Context(), s) {
 				personalMCP.ServeHTTP(w, r)
 			} else if anonymous || personal {
 				readOnlyMCP.ServeHTTP(w, r)
@@ -250,7 +370,7 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		}
 		if r.URL.RawQuery != "" {
 			for k, v := range r.URL.Query() {
-				if (k != "repo" && k != "after" && !(k == "revision" && r.URL.Path == Prefix+"/v1/repo/plugins") && !(k == "branch" && r.URL.Path == Prefix+"/api/admin/v1/repo/commit-options") && !(refsParameters[k] && r.URL.Path == Prefix+"/v1/repo/refs")) || len(v) != 1 {
+				if (k != "repo" && k != "after" && !(k == "revision" && r.URL.Path == Prefix+"/v1/repo/plugins") && !(k == "branch" && r.URL.Path == Prefix+"/api/admin/v1/repo/commit-options") && !((k == "limit" || k == "id") && r.URL.Path == repoQueryErrorsPath) && !(refsParameters[k] && r.URL.Path == Prefix+"/v1/repo/refs") && !(k == "window" && r.URL.Path == Prefix+"/api/admin/v1/statistics") && !(serviceLogParameters[k] && r.URL.Path == serviceLogsPath)) || len(v) != 1 {
 					status = 400
 					writeError(w, id, status, "INVALID_QUERY_PARAMETERS", "Unexpected or repeated query parameter.")
 					return
@@ -270,6 +390,8 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			}
 		}
 		var result any
+		// raw writes a non-JSON success response instead of result.
+		var raw func()
 		var err error
 		var existsCreator *sso.Person
 		var accessHelp *registrationAccessFailure
@@ -298,18 +420,33 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 				_, err = s.Catalog(r.Context(), "")
 				result = map[string]any{"status": "ready", "scope": "authenticated-backend"}
 			}
+		case serviceLogsPath:
+			if method("GET") {
+				q := r.URL.Query()
+				hours, _ := strconv.Atoi(q.Get("hours"))
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				result = s.ServiceLogs(service.ServiceLogQuery{Hours: hours, Level: q.Get("level"), Limit: limit, Msg: q.Get("msg")})
+			}
 		case Prefix + "/api/admin/v1/statistics":
 			if method("GET") {
-				result = s.StatisticsFor(r.Context())
+				window, _ := strconv.Atoi(r.URL.Query().Get("window"))
+				if window < 0 || window > 31*1440 {
+					window = 0
+				}
+				result = s.StatisticsWindowFor(r.Context(), window)
 				if s.Credentials != nil {
 					budget, stop := context.WithTimeout(r.Context(), 3*time.Second)
 					result.(map[string]any)["credential_warnings"] = s.Credentials.Warnings(budget)
 					stop()
 				}
 			}
+		case Prefix + "/api/admin/v1/cluster":
+			if method("GET") {
+				result = s.ClusterStatusFor(r.Context())
+			}
 		case Prefix + "/api/admin/v1/instances":
 			if method("GET") {
-				result, err = s.Instances(r.Context())
+				result, err = s.InstancesFor(r.Context())
 			}
 		case Prefix + "/v1/code-sources":
 			if method("GET") {
@@ -317,7 +454,29 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			}
 		case Prefix + "/v1/capabilities":
 			if method("GET") {
-				result = map[string]any{"Protocol": "zoekt-single-repo-v1", "Operations": []string{"search", "read", "list", "diff", "resolve", "refs", "availability", "commits", "prepare"}, "Authentication": "access-policy", "SearchProfile": "text-no-ctags", "SymbolSearch": false, "ChunkMatches": false}
+				result = map[string]any{"Protocol": "zoekt-single-repo-v1", "Operations": []string{"search", "read", "list", "diff", "resolve", "refs", "availability", "commits", "prepare", "diff-metadata", "blob", "blobs", "scope-availability", "directories", "prepare-content"}, "Authentication": "access-policy", "SearchProfile": "text-no-ctags", "SymbolSearch": false, "ChunkMatches": false}
+			}
+		case Prefix + "/v1/tags":
+			if method("GET") {
+				result, err = s.Tags(r.Context())
+			}
+		case Prefix + "/v1/tags/rename":
+			if method("POST") {
+				var q struct {
+					From string `json:"from"`
+					To   string `json:"to"`
+				}
+				if decode(&q) {
+					var out service.TagRename
+					if out, err = s.RenameTag(r.Context(), q.From, q.To); err == nil {
+						// Token scopes follow the rename. The new name is unique,
+						// so this never widens a scope.
+						if browserAuth != nil {
+							out.TokensUpdated, err = browserAuth.RenameScopeTag(r.Context(), q.From, out.To, true)
+						}
+						result = out
+					}
+				}
 			}
 		case Prefix + "/v1/repos", Prefix + "/api/admin/v1/repos":
 			if r.Method == "GET" {
@@ -335,10 +494,17 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 						if q.SyncIntervalMinutes != nil {
 							interval = *q.SyncIntervalMinutes
 						}
+						warnings := service.LimitSyncInterval(r.Context(), &interval, 0)
+						if c.PreferredSite != "" {
+							warnings = append(warnings, service.Warning{Code: "SITE_RECOMMENDED", Message: "This site keeps serving, but new repositories are better registered on " + c.PreferredSite + " (distributed service with ample storage)."})
+						}
 						var row control.Repository
-						row, err = s.RegisterWithGitTimeout(r.Context(), q.Name, policy, interval, q.IndexMode, q.PathGroups, q.PublicRead, q.CodeProvider, q.GitTimeoutMinutes, r.Header.Get("Idempotency-Key"))
+						row, err = s.RegisterWithExtras(r.Context(), q.Name, policy, interval, q.IndexMode, q.PathGroups, q.PublicRead, q.CodeProvider, q.GitTimeoutMinutes, service.RegisterExtras{Tags: q.Tags, ManualUpdates: q.ManualUpdates}, r.Header.Get("Idempotency-Key"))
 						accessHelp = accessFailure(r, browserAuth, err, q.Name, q.CodeProvider)
-						result = row
+						result = struct {
+							control.Repository
+							Warnings []service.Warning `json:"warnings,omitempty"`
+						}{row, warnings}
 						// A taken name names its registrant, so the caller can ask to become a manager.
 						var ce *contract.Error
 						if row.CreatorID != "" && browserAuth != nil && errors.As(err, &ce) && ce.Code == "REPOSITORY_EXISTS" {
@@ -386,11 +552,14 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 					if e != nil {
 						err = contract.Fail("PRECONDITION_REQUIRED", "If-Match revision is required.", 428)
 					} else {
+						warnings := s.LimitUpdate(r.Context(), repo, &q)
 						var row control.Repository
 						row, err = s.Update(r.Context(), repo, q, rev)
 						// The website replaces its repository with this response; keep the
 						// caller's permission and people so a manager can keep editing.
-						result = viewRepository(r.Context(), row, browserAuth)
+						view := viewRepository(r.Context(), row, browserAuth)
+						view.Warnings = warnings
+						result = view
 					}
 				}
 			} else {
@@ -400,7 +569,12 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			if method("POST") {
 				var q service.Update
 				if decode(&q) {
-					result, err = s.Preview(r.Context(), repo, q)
+					warnings := s.LimitUpdate(r.Context(), repo, &q)
+					var preview any
+					if preview, err = s.Preview(r.Context(), repo, q); err == nil && len(warnings) > 0 {
+						preview.(map[string]any)["warnings"] = warnings
+					}
+					result = preview
 				}
 			}
 		case Prefix + "/api/admin/v1/repo/prepare":
@@ -464,6 +638,32 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 					}
 				}
 			}
+		case repoQueryErrorsPath:
+			if method("GET") {
+				if s.QueryLogs == nil {
+					err = contract.Fail("ERROR_LOGS_UNAVAILABLE", "Query logs are unavailable.", 503)
+				} else if rows, e := s.QueryLogs.Store.Read(r.Context()); e != nil {
+					err = contract.Fail("ERROR_LOGS_UNAVAILABLE", "Query logs could not be loaded.", 503)
+				} else if id := r.URL.Query().Get("id"); id != "" {
+					err = contract.Fail("ERROR_LOG_NOT_FOUND", "Log expired or does not exist.", 404)
+					for _, entry := range rows {
+						if entry.ID == id && entry.Repository == repo {
+							result, err = entry, nil
+							break
+						}
+					}
+				} else {
+					result, err = queryErrorPage(rows, repo, r.URL.Query().Get("after"), r.URL.Query().Get("limit"))
+				}
+			}
+		case resumeUpdatesPath:
+			if method("POST") {
+				var row control.Repository
+				if row, err = s.ResumeUpdates(r.Context(), repo); err == nil {
+					w.Header().Set("ETag", `"`+strconv.FormatInt(row.Revision, 10)+`"`)
+					result = viewRepository(r.Context(), row, browserAuth)
+				}
+			}
 		case Prefix + "/api/admin/v1/repo/purge":
 			if method("POST") {
 				rev, e := strconv.ParseInt(strings.Trim(r.Header.Get("If-Match"), `"`), 10, 64)
@@ -515,6 +715,43 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 					result, err = s.Diff(r.Context(), repo, q)
 				}
 			}
+		case Prefix + "/v1/repo/blob":
+			if method("POST") {
+				var q contract.BlobRequest
+				if decode(&q) {
+					// The read slot covers the bytes until this handler has written them.
+					f, release, e := s.RawFile(r.Context(), repo, q, c.MaxBlobBytes)
+					defer release()
+					if err = e; err == nil {
+						raw = func() { writeRawFile(w, f) }
+					}
+				}
+			}
+		case Prefix + "/v1/repo/blobs":
+			if method("POST") {
+				var q contract.BlobsRequest
+				if decode(&q) {
+					commit, items, release, e := s.RawFiles(r.Context(), repo, q, c.MaxBlobBytes)
+					defer release()
+					if err = e; err == nil {
+						raw = func() { writeRawFrames(w, commit, items) }
+					}
+				}
+			}
+		case Prefix + "/v1/repo/scope-availability":
+			if method("POST") {
+				var q contract.ScopeAvailabilityRequest
+				if decode(&q) {
+					result, err = s.ScopeAvailability(r.Context(), repo, q)
+				}
+			}
+		case Prefix + "/v1/repo/directories":
+			if method("POST") {
+				var q contract.DirectoriesRequest
+				if decode(&q) {
+					result, err = s.Directories(r.Context(), repo, q)
+				}
+			}
 		case Prefix + "/api/search":
 			if method("POST") {
 				var q contract.SearchRequest
@@ -546,8 +783,32 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			}
 			return
 		}
+		if raw != nil {
+			raw()
+			return
+		}
 		writeJSON(w, status, result)
 	})
+	self = h
 	var guarded http.Handler = h
-	return webui.Wrap(http.TimeoutHandler(guarded, c.RequestTimeout(), `{"Error":"Request deadline exceeded.","Meta":{"Status":"error","Code":"QUERY_DEADLINE_EXCEEDED"}}`))
+	return publicsite.Wrap(c.PublicSites, webui.Wrap(http.TimeoutHandler(guarded, c.RequestTimeout(), `{"Error":"Request deadline exceeded.","Meta":{"Status":"error","Code":"QUERY_DEADLINE_EXCEEDED"}}`)))
+}
+
+// displayNames renders people as "Name (email prefix)" for messages.
+func displayNames(people []sso.Person) []string {
+	out := make([]string, 0, len(people))
+	for _, p := range people {
+		name := p.Name
+		if user, _, ok := strings.Cut(p.Email, "@"); ok && user != "" {
+			if name == "" {
+				name = user
+			} else {
+				name += " (" + user + ")"
+			}
+		}
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
 }

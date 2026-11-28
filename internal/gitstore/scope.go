@@ -25,7 +25,11 @@ func ValidateGroup(group string) error {
 // GroupRepositoryDir keeps independently fetched groups within the logical
 // repository's cleanup boundary. No user path becomes a filesystem component.
 func GroupRepositoryDir(root, repo, group string) (string, error) {
-	p, err := RepositoryDir(root, repo)
+	return GroupRepositoryDirAt(root, repo, group, 0)
+}
+
+func GroupRepositoryDirAt(root, repo, group string, epoch int) (string, error) {
+	p, err := RepositoryDirAt(root, repo, epoch)
 	if err != nil {
 		return "", err
 	}
@@ -40,9 +44,9 @@ func (s *Store) repositoryDir(repo string) (string, error) {
 		return "", contract.Fail("INVALID_REPO", "Store is bound to a different repository.", 400)
 	}
 	if s.group != "" {
-		return GroupRepositoryDir(s.root, repo, s.group)
+		return GroupRepositoryDirAt(s.root, repo, s.group, s.epoch)
 	}
-	return RepositoryDir(s.root, repo)
+	return RepositoryDirAt(s.root, repo, s.epoch)
 }
 func (s *Store) ForGroup(repo, group string) (*Store, error) {
 	if _, err := GroupRepositoryDir(s.root, repo, group); err != nil {

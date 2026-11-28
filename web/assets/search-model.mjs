@@ -150,8 +150,13 @@ export function selectableRepository(repo) {
 }
 
 // Catalog observed_at is the last repository synchronization time.
+// The first screen shows this repository whenever it is searchable.
+// The repository the search page opens first (config/deployment.json
+// "search_default_repo"; empty: the most recently synchronized one).
+export const PREFERRED_REPOSITORY=(globalThis.DEPLOYMENT||{}).search_default_repo??'context4ai/sourcegraph';
 export function defaultRepository(catalog, previous) {
  const available=catalog.filter(r=>r.enabled&&!r.deleted&&r.published_index_count!==0);
+ if(PREFERRED_REPOSITORY&&available.some(r=>r.name===PREFERRED_REPOSITORY))return PREFERRED_REPOSITORY;
  if(available.some(r=>r.name===previous))return previous;
  const timestamp=r=>{const n=Date.parse(r.observed_at||'');return Number.isFinite(n)?n:0;};
  return [...available].sort((a,b)=>timestamp(b)-timestamp(a)||a.name.localeCompare(b.name))[0]?.name||'';

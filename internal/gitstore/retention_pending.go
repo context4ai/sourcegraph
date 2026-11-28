@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const retentionMarker = "snapshot-retention"
@@ -33,12 +34,12 @@ func (s *Store) InvalidateRetention(repo string) error {
 	return nil
 }
 
-// RetentionPending reports whether Git objects may await collection: the
-// marker is missing (invalidated before a revocation, or never written) or
-// names a commit that commits no longer contains. A repository directory that
-// does not exist has nothing to collect. Any other failure to inspect is
-// returned, so callers can tell "nothing to do" from "cannot check". It never
-// runs Git.
+// RetentionPending reports whether Git objects await collection now (see
+// retentionDue): the marker is missing (invalidated before an eviction, or
+// never written), or the last rewrite is a day old and a commit it kept has
+// left since (or a week old). A repository directory that does not exist has
+// nothing to collect. Any other failure to inspect is returned, so callers
+// can tell "nothing to do" from "cannot check". It never runs Git.
 func (s *Store) RetentionPending(repo string, commits []string) (bool, error) {
 	if len(commits) == 0 {
 		return false, nil
@@ -56,12 +57,44 @@ func (s *Store) RetentionPending(repo string, commits []string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	previous, err := os.ReadFile(filepath.Join(p, retentionMarker))
+	return retentionDue(filepath.Join(p, retentionMarker), commits, time.Now(), s.retiredWaiting(p))
+}
+
+// The marker lists the commits kept by the last rewrite; its modification
+// time is when that rewrite finished. Rewriting is the most expensive Git
+// operation and, with the pack retire delay, briefly doubles a repository's
+// packs on shared storage, so it runs at most daily and only when there is
+// something to reclaim: commits left since the last rewrite, or a week
+// passed (objects left behind by interrupted fetches), and not while the packs
+// the last rewrite replaced still wait for their retire delay. A missing
+// marker (the first collection, or an eviction that needs the space now)
+// rewrites at once.
+const (
+	retentionRewriteInterval = 24 * time.Hour
+	retentionRewriteMaxAge   = 7 * 24 * time.Hour
+)
+
+func retentionDue(markerPath string, commits []string, now time.Time, retiredWaiting bool) (bool, error) {
+	previous, err := os.ReadFile(markerPath)
 	if os.IsNotExist(err) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if retiredWaiting {
+		return false, nil // the packs the last rewrite replaced are still on disk
+	}
+	info, err := os.Stat(markerPath)
+	if err != nil {
+		return false, err
+	}
+	age := now.Sub(info.ModTime())
+	if age < retentionRewriteInterval {
+		return false, nil
+	}
+	if age >= retentionRewriteMaxAge {
+		return true, nil
 	}
 	current := map[string]bool{}
 	for _, sha := range commits {

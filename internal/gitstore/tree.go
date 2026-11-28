@@ -25,8 +25,10 @@ type Entry struct {
 	Size          *int64
 }
 type Tree struct {
-	UnsupportedPathsSkipped bool   `json:",omitempty"`
-	Via                     string `json:",omitempty"`
+	// ServedHead: a branch request was answered from an older, fully indexed head.
+	ServedHead              *contract.ServedHead `json:",omitempty"`
+	UnsupportedPathsSkipped bool                 `json:",omitempty"`
+	Via                     string               `json:",omitempty"`
 	Commit                  string
 	TreeOID                 string
 	Entries                 []Entry
@@ -53,12 +55,23 @@ func (s *Store) List(ctx context.Context, repo, commit, path string, first int, 
 	if first < 1 || first > 1000 {
 		return result, contract.Fail("INVALID_LIMIT", "Directory limit must be in 1..1000.", 400)
 	}
-	p, err := s.fixed(ctx, repo, commit)
+	p, pooled, err := s.fixedReader(ctx, repo, commit)
 	if err != nil {
 		return result, err
 	}
 	requestedPath := path
-	if path != "" {
+	// A real directory (no link on the way) is resolved by the reader pool;
+	// anything else takes the one-shot path below, unchanged.
+	if pooled {
+		tree, ok, e := s.readers.treeAt(ctx, p, commit, path, s.commandTimeout(ctx))
+		if e != nil {
+			return result, e
+		}
+		if ok {
+			result.TreeOID = tree
+		}
+	}
+	if result.TreeOID == "" && path != "" {
 		resolved, e := s.resolvePath(ctx, p, repo, commit, path, nil)
 		if e != nil {
 			return result, e
@@ -74,22 +87,24 @@ func (s *Store) List(ctx context.Context, repo, commit, path string, first int, 
 			result.Via = requestedPath
 		}
 	}
-	spec := commit + ":" + path
-	oid, err := s.run(ctx, p, 100, "rev-parse", "--verify", spec)
-	if err != nil {
-		var problem *contract.Error
-		if !errors.As(err, &problem) || problem.Code != "GIT_OPERATION_FAILED" {
+	if result.TreeOID == "" {
+		spec := commit + ":" + path
+		oid, err := s.run(ctx, p, 100, "rev-parse", "--verify", spec)
+		if err != nil {
+			var problem *contract.Error
+			if !errors.As(err, &problem) || problem.Code != "GIT_OPERATION_FAILED" {
+				return result, err
+			}
+			return result, contract.Fail("FILE_NOT_FOUND", "Directory was not found.", 404)
+		}
+		result.TreeOID = strings.TrimSpace(string(oid))
+		typ, err := s.run(ctx, p, 100, "cat-file", "-t", result.TreeOID)
+		if err != nil {
 			return result, err
 		}
-		return result, contract.Fail("FILE_NOT_FOUND", "Directory was not found.", 404)
-	}
-	result.TreeOID = strings.TrimSpace(string(oid))
-	typ, err := s.run(ctx, p, 100, "cat-file", "-t", result.TreeOID)
-	if err != nil {
-		return result, err
-	}
-	if strings.TrimSpace(string(typ)) != "tree" {
-		return result, contract.Fail("NOT_A_DIRECTORY", "Path is not a directory.", 422)
+		if strings.TrimSpace(string(typ)) != "tree" {
+			return result, contract.Fail("NOT_A_DIRECTORY", "Path is not a directory.", 422)
+		}
 	}
 	data, err := s.run(ctx, p, 8<<20, "ls-tree", "-z", result.TreeOID)
 	if err != nil {
@@ -145,9 +160,19 @@ func (s *Store) List(ctx context.Context, repo, commit, path string, first int, 
 		b, _ := json.Marshal(treeCursor{Commit: commit, Path: requestedPath, Last: result.Entries[len(result.Entries)-1].Name, Scope: s.scopeKey()})
 		result.NextCursor = base64.RawURLEncoding.EncodeToString(b)
 	}
-	sizes, err := s.blobSizes(ctx, p, result.Entries)
-	if err != nil {
-		return result, err
+	var sizes map[string]int64
+	if pooled {
+		var ok bool
+		if sizes, ok, err = s.readers.blobSizes(ctx, p, result.Entries, s.commandTimeout(ctx)); err != nil {
+			return result, err
+		} else if !ok {
+			sizes = nil
+		}
+	}
+	if sizes == nil {
+		if sizes, err = s.blobSizes(ctx, p, result.Entries); err != nil {
+			return result, err
+		}
 	}
 	resolver := linkResolver{store: s, ctx: ctx, repo: repo, commit: commit, dir: p}
 	for i := range result.Entries {

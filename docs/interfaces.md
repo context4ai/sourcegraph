@@ -77,7 +77,10 @@ Repository routes take `?repo=owner/repository`.
 | `GET /sourcegraph/v1/repo/refs` | List and search branches and tags (`kind/query/author/title/since/until/sort/first/after`) |
 | `POST /sourcegraph/v1/repo/read` | Read a line range |
 | `POST /sourcegraph/v1/repo/list` | List a directory |
-| `POST /sourcegraph/v1/repo/diff` | Changed paths between two commits |
+| `POST /sourcegraph/v1/repo/diff` | Changed paths between two commits; `NamesOnly` returns metadata only (see [remote reads](#remote-reads)) |
+| `POST /sourcegraph/v1/repo/blob`, `POST /sourcegraph/v1/repo/blobs` | Raw file bytes, one or a batch (see [remote reads](#remote-reads)) |
+| `POST /sourcegraph/v1/repo/scope-availability` | Whether a commit and paths can be read here |
+| `POST /sourcegraph/v1/repo/directories` | Every directory below a path, recursively |
 | `POST /sourcegraph/api/search` | Search, with the same options as the CLI |
 | `POST /sourcegraph/api/admin/v1/repo/prepare` | Queue indexing or synchronization |
 
@@ -126,7 +129,7 @@ sourcegraph-cli read -repo context4ai/context -path README.md -start-line 1 -end
 | `-path`, `-start-line`, `-end-line` | Read target and range (default lines 1–100) |
 | `-first`, `-after` | Page size and cursor for `list` and `diff` |
 | `-base`, `-head` | Commits for `diff` |
-| `-kind`, `-key` | `prepare` kind (`index` or `sync`) and idempotency key |
+| `-kind`, `-key` | `prepare` kind (`index`, `content` or `sync`) and idempotency key |
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -136,6 +139,21 @@ sourcegraph-cli read -repo context4ai/context -path README.md -start-line 1 -end
 Personal API keys are created from a signed-in user's settings. A key can prepare (MCP `prepare` or `POST /api/admin/v1/repo/prepare`) a repository its owner manages, or any repository it can see when its owner is currently a site administrator; this is checked on every call. MCP lists `prepare` only for keys whose owner is an administrator or manages at least one repository (refreshed within a minute). Keys are limited to 10 prepare calls a minute.
 
 Manual preparation is paced per repository across the website, HTTP and MCP. A request identical to a queued or running job (same group, kind and revision) returns that job and adds no queue load. Any other new request within 30 seconds of the repository's last accepted manual request returns `429 RATE_LIMITED` with `Retry-After`; one request queuing every monorepo group is a single request. Scheduled work is not paced.
+
+### Command-line client `sourcegraph`
+
+`npm i -g https://github.com/context4ai/sourcegraph/releases/latest/download/sourcegraph-cli.tgz` installs `sourcegraph`, a fuller client that also registers and manages repositories, personal tokens and site settings. `sourcegraph login` signs in through the website and stores a 90-day personal token; `sourcegraph --help` lists every command. See [cli/README.md](../cli/README.md). The agent skill in [skills/sourcegraph](../skills/sourcegraph/SKILL.md) teaches agents to use MCP or this CLI: `npx skills add context4ai/sourcegraph --skill sourcegraph`.
+
+## Remote reads
+
+For clients that update knowledge without a checkout. `GET /v1/capabilities` lists `diff-metadata`, `blob`, `blobs`, `scope-availability`, `directories` and `prepare-content` in `Operations`. These operations never run read plugins; paths are relative to the repository root, and in monorepo mode a path must lie inside a registered path group (link expansions do not count). They use the same authentication as search and read.
+
+- **Metadata-only diff:** `diff` with `"NamesOnly": true` (MCP `names_only`) runs `git diff-tree` only: `Path/ChangeKind/OldOID/NewOID/OldMode/NewMode`, up to 1000 per page, no prepared contents needed. Missing trees answer `409` (`SCOPE_NOT_READY` or `CONTENT_NOT_READY`); more than 8 MiB of output answers `422 DIFF_TOO_LARGE`. Patch diffs keep 1–100 per page; a patch over its budget returns its leading whole lines with `PatchTruncated`.
+- **Raw file:** `POST /v1/repo/blob` with `{"Revision","Path"}` returns `application/octet-stream`, the bytes of `git cat-file blob <commit>:<path>`, with `X-Sourcegraph-Blob-OID`, `X-Sourcegraph-Commit` and `X-Sourcegraph-Kind` (`file` or `symlink`). Symlinks are not followed; a path below a symlinked directory is `404 FILE_NOT_FOUND`. Other codes: `422 NOT_A_FILE`, `413 FILE_TOO_LARGE` (above `max_blob_bytes`, default 8 MiB), `503 GIT_OBJECT_NOT_HYDRATED` (retryable), `409 CONTENT_NOT_READY`.
+- **Raw batch:** `POST /v1/repo/blobs` with `{"Revision","Paths"}` (1–100 paths) returns `application/vnd.sourcegraph.raw-frames`: a JSON line `{"Commit","Count"}`, then per path a JSON line `{"Path","Kind","BlobOID","Size"}` followed by exactly `Size` bytes, or `{"Path","Error":{"Code","Message"}}`. A batch holds at most 16 MiB; a file over the per-file limit is `FILE_TOO_LARGE`, one that no longer fits is `READ_BUDGET_EXCEEDED` (read it in a new batch).
+- **Availability by commit and paths:** `POST /v1/repo/scope-availability` with `{"Revision","Paths"}` answers whether the commit is in the readable set (`Observed`, `200` with `false` when not), each path's group and coverage, whether contents and the index are ready, queued and running jobs, and the previous index and sync durations.
+- **Directories:** `POST /v1/repo/directories` with `{"Revision","Path","First","After"}` lists every directory below `Path`, recursively, in byte order (1–1000 per page); `NOT_A_DIRECTORY` and `DIRECTORY_LIMIT` (over 8 MiB of Git output) answer `422`.
+- **Contents-only preparation:** administration prepare `kind: "content"` (full SHA) or MCP `prepare` with `content_only: true` fetches the commit and, in monorepo mode, downloads its path-group contents without building an index; `read`, `read_many`, `list`, `diff` and the raw reads then work, and search scans its files. Permissions and pacing are those of `prepare`; the snapshot is not pinned.
 
 ## Unsupported Git paths
 

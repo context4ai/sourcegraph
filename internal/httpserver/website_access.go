@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,13 +23,13 @@ var refsParameters = map[string]bool{"kind": true, "query": true, "author": true
 func publicRead(r *http.Request) bool {
 	if r.Method == "GET" {
 		switch r.URL.Path {
-		case Prefix + "/v1/repo/plugins", Prefix + "/v1/capabilities", Prefix + "/v1/code-sources", Prefix + "/v1/repos", Prefix + "/v1/repo/availability", Prefix + "/v1/repo/refs", Prefix + "/v1/repo/commits", Prefix + "/api/admin/v1/repos", Prefix + "/api/admin/v1/repo", Prefix + "/api/admin/v1/statistics":
+		case Prefix + "/v1/repo/plugins", Prefix + "/v1/capabilities", Prefix + "/v1/code-sources", Prefix + "/v1/repos", Prefix + "/v1/tags", Prefix + "/v1/repo/availability", Prefix + "/v1/repo/refs", Prefix + "/v1/repo/commits", Prefix + "/api/admin/v1/repos", Prefix + "/api/admin/v1/repo", Prefix + "/api/admin/v1/statistics", Prefix + "/api/admin/v1/cluster", Prefix + "/api/admin/v1/instances":
 			return true
 		}
 	}
 	if r.Method == "POST" {
 		switch r.URL.Path {
-		case Prefix + "/api/search", Prefix + "/v1/repo/resolve", Prefix + "/v1/repo/read", Prefix + "/v1/repo/list", Prefix + "/v1/repo/diff":
+		case Prefix + "/api/search", Prefix + "/v1/repo/resolve", Prefix + "/v1/repo/read", Prefix + "/v1/repo/list", Prefix + "/v1/repo/diff", Prefix + "/v1/repo/blob", Prefix + "/v1/repo/blobs", Prefix + "/v1/repo/scope-availability", Prefix + "/v1/repo/directories":
 			return true
 		}
 	}
@@ -54,13 +56,50 @@ func sameOrigin(r *http.Request, configured string) bool {
 	return u.Scheme == "https" || (u.Scheme == "http" && loopback)
 }
 
-func anonymousActor(r *http.Request) string {
+func anonymousActor(r *http.Request, proxies []netip.Prefix) string {
+	return fmt.Sprintf("anonymous:%x", sha256.Sum256([]byte(clientAddress(r, proxies...))))
+}
+
+// clientAddress is the peer address used for anonymous attribution and limits.
+// Client-provided forwarding headers are never trusted; the exceptions are a
+// request from loopback, where the co-located site entry (context-site)
+// replaces X-Forwarded-For with the single peer address it observed, and a
+// peer in the configured trusted proxies, whose right-most untrusted
+// X-Forwarded-For hop is the client.
+func clientAddress(r *http.Request, proxies ...netip.Prefix) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	// Never trust client-provided forwarding headers for attribution or limits.
-	return fmt.Sprintf("anonymous:%x", sha256.Sum256([]byte(host)))
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() && !trustedProxy(netip.MustParseAddr(ip.String()), proxies) {
+		if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); forwarded != "" && !strings.Contains(forwarded, ",") {
+			if peer := net.ParseIP(forwarded); peer != nil {
+				return peer.String()
+			}
+		}
+	}
+	if peer, err := netip.ParseAddr(host); err == nil && trustedProxy(peer, proxies) {
+		hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if err != nil {
+				break
+			}
+			if hop = hop.Unmap(); !trustedProxy(hop, proxies) {
+				return hop.String()
+			}
+		}
+	}
+	return host
+}
+
+func trustedProxy(ip netip.Addr, proxies []netip.Prefix) bool {
+	for _, p := range proxies {
+		if p.Contains(ip.Unmap()) {
+			return true
+		}
+	}
+	return false
 }
 
 type bucket struct {
@@ -70,6 +109,23 @@ type bucket struct {
 type websiteLimits struct {
 	mu      sync.Mutex
 	buckets map[string]bucket
+}
+
+// InstanceCount reports how many instances share the site's traffic. Each
+// instance counts its own requests, so every limit is split among them; the
+// load balancer spreads clients evenly enough for per-minute limits.
+var InstanceCount = func() int { return 1 }
+
+func share(limit int) int {
+	n := InstanceCount()
+	if n <= 1 {
+		return limit
+	}
+	v := (limit + n - 1) / n
+	if v < 1 {
+		v = 1
+	}
+	return v
 }
 
 func (l *websiteLimits) allow(actor, kind string, perClient, total int) bool {
@@ -87,7 +143,7 @@ func (l *websiteLimits) allow(actor, kind string, perClient, total int) bool {
 		}
 	}
 	keys := []string{kind + ":all", kind + ":" + actor}
-	maxima := []int{total, perClient}
+	maxima := []int{share(total), share(perClient)}
 	for i, key := range keys {
 		b, ok := l.buckets[key]
 		if !ok && len(l.buckets) >= 2048 {

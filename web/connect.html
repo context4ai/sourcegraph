@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>接入 · Context Source Graph</title>
+  <title>接入 · {{brand}}</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/base.css?v=20260927-5">
   <script src="assets/clients.js?v=20260927-5"></script>
@@ -17,7 +17,7 @@
 <main class="mx-auto max-w-page px-4 sm:px-8">
   <section class="pb-8 pt-10 sm:pt-12">
     <h1 class="type-page" data-en="Connect your agent">接入你的 Agent</h1>
-    <p class="type-deck lede mt-4" data-en="Choose the setup for your scenario">按使用场景选择对应的接入配置</p>
+    <p id="connect-lede" class="type-deck lede mt-4">按使用场景选择对应的接入配置</p>
   </section>
 
   <section id="client-panel"></section>
@@ -34,7 +34,7 @@
       <div class="field relative overflow-hidden">
         <div id="flow-progress" class="progress"></div>
         <div class="flex items-center gap-3 px-5 pt-4">
-          <span class="type-fig shrink-0">Agent · context-sourcegraph</span>
+          <span class="type-fig shrink-0">Agent · <span data-dep-text="mcp_server_name">context-sourcegraph</span></span>
           <button id="flow-replay" class="invisible ml-auto shrink-0 text-[12.5px] text-muted hover:text-ink"></button>
         </div>
         <div aria-live="polite" id="flow-trace" class="min-h-[260px] px-5 pb-5 pt-4 font-mono text-[12.5px] leading-[1.75]"></div>
@@ -93,7 +93,10 @@
           <div class="flex gap-4"><span class="font-mono text-[12px] text-muted pt-1">02</span><div><h3 class="text-[14px]" data-en="Customize the returned business information">业务自定义返回内容</h3><p class="mt-1 text-[13px] text-muted" data-en="Process read parameters and results to present evidence chains or recommend related content">插件可以根据查询条件和结果，继续进行信息处理，可以实现证据链呈现、相关内容推荐</p></div></div>
           <div class="flex gap-4"><span class="font-mono text-[12px] text-muted pt-1">03</span><div><h3 class="text-[14px]" data-en="Agents read more through MCP">Agent 通过 MCP 方法读取到更多内容</h3><p class="mt-1 text-[13px] text-muted" data-en="Explore more context around retrieved snippets through extension fields in the response">通过返回结果中的扩展字段了解更多检索片段的上下文</p></div></div>
         </div>
-        <a href="/sourcegraph/plugins/llms.txt" target="_blank" rel="noopener noreferrer" class="mt-6 inline-block text-[14px] text-muted underline-offset-2 hover:text-ink hover:underline" data-en="Plugin extensions and usage">插件扩展与使用</a>
+        <div class="mt-6 flex flex-wrap gap-x-6 gap-y-2 text-[14px] text-muted">
+          <a href="" data-dep-href="docs.plugin_guide" target="_blank" rel="noopener noreferrer" class="underline-offset-2 hover:text-ink hover:underline" data-en="Guide: evidence plugin with Context ↗">使用指南：Context 证据插件 ↗</a>
+          <a href="/sourcegraph/plugins/llms.txt" target="_blank" rel="noopener noreferrer" class="underline-offset-2 hover:text-ink hover:underline" data-en="Plugin development reference (llms.txt) ↗">插件开发参考（llms.txt）↗</a>
+        </div>
       </div>
       <div class="min-w-0">
         <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -126,6 +129,96 @@
             <div id="plugin-demo-plain" class="mt-7 hidden border-t rule pt-5 text-[13px] text-muted" data-en="Only the original content is returned. No plugin runs">仅返回原文，不执行插件。</div>
           </div>
           <div class="flex items-center gap-2 border-t rule px-5 py-3 text-[12px] text-muted"><span class="dot"></span><span id="plugin-demo-caption"></span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="sites" class="mt-20 scroll-mt-14 border-t rule pt-12">
+    <div class="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+      <div class="min-w-0">
+        <h2 class="type-section" data-en="Which address to use">选择地址</h2>
+        <p id="sites-intro" class="type-deck mt-4"></p>
+        <div id="site-list" class="mt-8 space-y-5"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="maintain" class="mt-20 scroll-mt-14 border-t rule pt-12">
+    <div class="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+      <div class="min-w-0">
+        <h2 class="type-section">Skill 与 CLI</h2>
+        <p class="type-deck mt-4" data-en="The Skill teaches agents how to use Sourcegraph; the CLI brings it to the terminal">Skill 让 Agent 会用，CLI 让终端可用</p>
+        <div class="mt-8 space-y-5">
+          <div class="flex items-baseline gap-4"><span class="w-16 shrink-0 font-mono text-[12px] text-muted">Skill</span><p class="min-w-0 text-[14px] leading-relaxed" data-en="Lets agents query code, register and manage repositories, handle sync jobs">让 Agent 查询代码、登记和管理仓库、处理同步任务</p></div>
+          <div class="flex items-baseline gap-4"><span class="w-16 shrink-0 font-mono text-[12px] text-muted">CLI</span><p class="min-w-0 text-[14px] leading-relaxed" data-en="One sourcegraph command to search, read and compare code and manage repositories">一个 sourcegraph 命令完成代码搜索、阅读、对比和仓库管理</p></div>
+        </div>
+      </div>
+      <div class="min-w-0">
+        <div class="field p-5 sm:p-6">
+          <div data-dep-show="skill.install" class="mb-5">
+          <span class="type-fig">Skill</span>
+          <pre class="mt-3 overflow-x-auto font-mono text-[12.5px] leading-[1.8]"><code data-dep-text="skill.install"></code></pre>
+          </div>
+          <span class="type-fig block">CLI</span>
+          <pre class="mt-3 overflow-x-auto font-mono text-[12.5px] leading-[1.8]"><code><span data-dep-text="cli_install"></span>
+sourcegraph search -r group/name "func main"
+sourcegraph read group/name cmd/main.go --start 1 --end 40</code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="visibility" class="mt-20 scroll-mt-14 border-t rule pt-12">
+    <div class="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+      <div class="min-w-0">
+        <h2 class="type-section" data-en="Which repositories MCP can query">MCP 可见范围</h2>
+        <p class="type-deck mt-4" data-en="Depends on whether the connection configuration carries an API Token">取决于接入配置是否携带 API Token</p>
+        <div class="mt-8 space-y-5">
+          <div class="flex gap-4"><span class="font-mono text-[12px] text-muted pt-1">01</span><div><h3 class="text-[14px]" data-en="Without a token: public repositories">不带 Token：公开仓库</h3><p class="mt-1 text-[13px] text-muted" data-en="By default only public repositories (L2) can be queried, anonymously">默认只能查询公开仓库（L2 公开），无需登录</p></div></div>
+          <div class="flex gap-4"><span class="font-mono text-[12px] text-muted pt-1">02</span><div><h3 class="text-[14px]" data-en="With a token: the token holder's scope">带 Token：按 Token 持有人的范围</h3><p class="mt-1 text-[13px] text-muted" data-en="Query: public and non-public (L3/L4) repositories. Manage: register repositories, change settings, run and retry jobs, add or remove managers — for repositories the holder manages (administrators: all), and site settings for administrators">可查询：公开与非公开（L3/L4）仓库；可管理：登记仓库、修改设置、发起和重试任务、增减管理员（持有人管理的仓库，站点管理员为全部），站点管理员还可修改站点设置</p></div></div>
+        </div>
+      </div>
+      <div class="min-w-0">
+        <div class="field p-5 sm:p-6">
+          <span class="type-fig" data-en="Quick connection">快速接入</span>
+          <div id="visibility-quick" class="mt-4 min-h-[72px]"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="private-deployment" class="mt-20 scroll-mt-14 border-t rule pt-12">
+    <div class="grid grid-cols-1 gap-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+      <div class="min-w-0">
+        <h2 class="type-section" data-en="Private deployment">私有化部署</h2>
+        <p id="connect-about" class="type-deck mt-4"></p>
+        <div class="mt-8 space-y-5">
+          <div class="flex gap-4"><span class="font-mono text-[12px] text-muted pt-1">01</span><div><h3 class="text-[14px]" data-en="When to deploy your own">什么时候自己部署</h3><p class="mt-1 text-[13px] text-muted" data-en="Large-scale code or many repositories, or code that is sensitive and should stay in your own environment.">代码规模大、仓库多，或代码数据敏感、需要留在自己环境里的业务。</p></div></div>
+          <div class="flex gap-4"><span class="font-mono text-[12px] text-muted pt-1">02</span><div><h3 class="text-[14px]" data-en="Deploys quickly">快速部署</h3><p class="mt-1 text-[13px] text-muted" data-en="One container with a data volume: Docker, Fly.io or any host with a large disk.">一个容器加一块数据卷即可运行：Docker、Fly.io 或任何大磁盘主机。</p></div></div>
+          <div class="flex gap-4"><span class="font-mono text-[12px] text-muted pt-1">03</span><div><h3 class="text-[14px]" data-en="Bring your own sign-in and database">自带登录与数据库</h3><p class="mt-1 text-[13px] text-muted" data-en="Google or GitHub sign-in, and SQLite, PostgreSQL or MongoDB for the control data.">Google 或 GitHub 登录；控制数据使用 SQLite、PostgreSQL 或 MongoDB。</p></div></div>
+        </div>
+      </div>
+      <div class="min-w-0">
+        <div class="field p-5 sm:p-6">
+          <div data-dep-show="source_repository">
+          <span class="type-fig" data-en="Source code">源码</span>
+          <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0">
+              <a href="" data-dep-href="source_repository" target="_blank" rel="noopener noreferrer" class="font-mono text-[15px] underline-offset-2 hover:underline" data-dep-text="source_repository_name">context4ai/sourcegraph</a>
+              <p class="mt-1 text-[13px] text-muted" data-en="Open source; pull requests are welcome.">开源项目，欢迎提交 PR。</p>
+            </div>
+            <a href="" data-dep-href="source_repository" target="_blank" rel="noopener noreferrer" class="shrink-0 rounded-control bg-ink px-3.5 py-1.5 text-[13.5px] text-paper hover:opacity-90" data-en="View repository ↗">查看仓库 ↗</a>
+          </div>
+          </div>
+          <div class="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div class="rounded-control bg-ink/[0.04] p-4">
+              <p class="text-[14px] font-medium" data-en="Docker · Fly.io">Docker · Fly.io</p>
+              <p class="mt-1.5 text-[13px] text-muted" data-en="The repository's Dockerfile and fly.toml run the service with SQLite on a volume.">仓库自带 Dockerfile 和 fly.toml，SQLite 放在数据卷上即可运行。</p>
+            </div>
+            <div class="rounded-control bg-ink/[0.04] p-4">
+              <p class="text-[14px] font-medium" data-en="Single host">单机</p>
+              <p class="mt-1.5 text-[13px] text-muted" data-en="One machine with large local disk; the simplest setup for a team's own repositories.">一台大磁盘机器即可运行，适合团队自用、配置最简单。</p>
+            </div>
+          </div>
         </div>
       </div>
     </div>

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,24 +109,30 @@ func TestCollectRetiresUnreferencedPerRepositoryWhileAnotherIsBusy(t *testing.T)
 	}
 }
 
-func TestStorageBudgetReclaimsExpiredIndexesFirst(t *testing.T) {
+// The budget bounds active data only: indexes no retained version references
+// (expired, or published but not recorded yet) wait for collection and do not
+// count, so they can never push a repository into eviction.
+func TestStorageBudgetCountsOnlyReferencedIndexes(t *testing.T) {
 	root := t.TempDir()
-	// The meter counts allocated 4 KiB blocks: one shard fits the budget, two do not.
-	r := control.Repository{Name: "org/a", Enabled: true, MaxStorageBytes: 6000, Versions: []control.Version{{Commit: collectionSHA, Generation: 1}}}
+	// The meter counts allocated 4 KiB blocks: one generation (shard and
+	// manifest) fits the in-flight ceiling, two do not.
+	r := control.Repository{Name: "org/a", Enabled: true, MaxStorageBytes: 8000, Versions: []control.Version{{Commit: collectionSHA, Generation: 1}}}
 	db := &collectionStore{repos: map[string]control.Repository{"org/a": r}}
 	s := &Service{DB: db, Root: root}
 	writeGeneration(t, root, "org/a", 1, true)
 	expired := writeGeneration(t, root, "org/a", 2, true)
+	writeGeneration(t, root, "org/a", 3, false)
 	if err := s.checkRepositoryBudget(context.Background(), r); err != nil {
-		t.Fatalf("expired indexes must be reclaimed before refusing: %v", err)
+		t.Fatalf("unreferenced indexes counted against the budget: %v", err)
 	}
-	if exists(expired) {
-		t.Fatal("expired generation still present")
+	if !exists(expired) {
+		t.Fatal("the budget check removed files; collection owns that")
 	}
-	writeGeneration(t, root, "org/a", 3, false) // young, referenced by nothing yet
+	// A second referenced generation does count.
+	r.Versions = append(r.Versions, control.Version{Commit: strings.Repeat("3", 40), Generation: 3})
 	var ce *contract.Error
 	if err := s.checkRepositoryBudget(context.Background(), r); !errors.As(err, &ce) || ce.Code != "REPOSITORY_STORAGE_LIMIT" {
-		t.Fatalf("a build in progress is never reclaimed: %v", err)
+		t.Fatalf("referenced indexes over the ceiling: %v", err)
 	}
 }
 
@@ -177,4 +184,80 @@ func TestPrepareRequiresAdministratorOrRepositoryManager(t *testing.T) {
 	if ok, _ := s.ManagesAnyRepository(base, "u2"); ok {
 		t.Fatal("u2 manages nothing")
 	}
+}
+
+// The manifest directory is shared: a manifest collected after the listing,
+// or one a build is still writing, does not fail a measurement; an old
+// invalid manifest still does.
+func TestRepositoryArtifactsToleratesConcurrentManifests(t *testing.T) {
+	root := t.TempDir()
+	repo := "org/repo"
+	writeGeneration(t, root, repo, 1, true)
+	s := &Service{Root: root}
+	// Being written: empty, just created.
+	if err := os.WriteFile(filepath.Join(root, "manifests", "2.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.repositoryArtifacts(context.Background(), repo)
+	if err != nil || len(got) != 1 || got[0].Target.RepositoryID != 1 {
+		t.Fatalf("young partial manifest: %v %+v", err, got)
+	}
+	// Collected after the listing: simulated by a name that vanishes. The
+	// listing and the read are separate steps, so remove between them is
+	// exactly what a missing file looks like to the read.
+	if err := os.Remove(filepath.Join(root, "manifests", "1.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = s.repositoryArtifacts(context.Background(), repo); err != nil || len(got) != 0 {
+		t.Fatalf("collected manifest: %v %+v", err, got)
+	}
+	// Old and invalid: corruption is still reported.
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(root, "manifests", "2.json"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.repositoryArtifacts(context.Background(), repo); err == nil {
+		t.Fatal("old invalid manifest accepted")
+	}
+}
+
+// Builds write manifests in place and collection removes them while other
+// repositories measure: measurements never fail on either.
+func TestRepositoryArtifactsUnderConcurrentWritesAndRemovals(t *testing.T) {
+	root := t.TempDir()
+	repo := "org/repo"
+	writeGeneration(t, root, repo, 1, true)
+	s := &Service{Root: root}
+	other, _ := json.Marshal(indexer.Artifact{Target: zoektclient.Target{Repo: "org/other", Commit: collectionSHA, RepositoryID: 2}, Shards: []string{"snapshot-2_0.zoekt"}})
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p := filepath.Join(root, "manifests", "2.json")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// As a build writes (create, then write) and collection removes.
+			f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err == nil {
+				f.Write(other[:len(other)/2])
+				f.Write(other[len(other)/2:])
+				f.Close()
+			}
+			os.Remove(p)
+		}
+	}()
+	for i := 0; i < 3000; i++ {
+		got, err := s.repositoryArtifacts(context.Background(), repo)
+		if err != nil || len(got) != 1 {
+			close(stop)
+			<-done
+			t.Fatalf("measurement %d failed: %v %+v", i, err, got)
+		}
+	}
+	close(stop)
+	<-done
 }

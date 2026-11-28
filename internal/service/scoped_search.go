@@ -12,6 +12,7 @@ import (
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/gitstore"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 	"github.com/context4ai/sourcegraph/internal/zoektclient"
 )
 
@@ -19,6 +20,8 @@ type selectedScope struct {
 	name    string
 	paths   []string
 	version control.Version
+	// gitEpoch is the repository's Git directory generation when selected.
+	gitEpoch int
 }
 
 func queryPaths(paths []string) ([]string, error) {
@@ -27,7 +30,20 @@ func queryPaths(paths []string) ([]string, error) {
 	}
 	out := make([]string, 0, len(paths))
 	seen := map[string]bool{}
-	for _, p := range paths {
+	whole := false
+	for _, original := range paths {
+		// rg-style spellings: "./src", "src/" and "." or "./" (the whole repository).
+		p := original
+		for strings.HasPrefix(p, "./") {
+			p = p[2:]
+		}
+		if p != "/" {
+			p = strings.TrimRight(p, "/")
+		}
+		if p == "." || (p == "" && strings.HasPrefix(original, ".")) {
+			whole = true
+			continue
+		}
 		if gitstore.ValidatePath(p, false) != nil {
 			return nil, contract.Fail("INVALID_PATHS", "Use repository-relative directories.", 400)
 		}
@@ -41,13 +57,32 @@ func queryPaths(paths []string) ([]string, error) {
 			seen[p] = true
 		}
 	}
+	if whole {
+		return []string{}, nil
+	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// groupLabel names a path group in messages; the unnamed group is the whole repository.
+func groupLabel(name string) string {
+	if name == "" {
+		return "The repository"
+	}
+	return "Group " + name
 }
 
 // Paths narrow registered coverage; a broader parent selects its registered children.
 // Every requested path must intersect coverage so typos cannot silently appear empty.
 func selectScopes(r control.Repository, sha string, paths []string) ([]selectedScope, error) {
+	scopes, err := selectScopesAt(r, sha, paths)
+	for i := range scopes {
+		scopes[i].gitEpoch = r.GitEpoch
+	}
+	return scopes, err
+}
+
+func selectScopesAt(r control.Repository, sha string, paths []string) ([]selectedScope, error) {
 	paths, err := queryPaths(paths)
 	if err != nil {
 		return nil, err
@@ -87,7 +122,7 @@ func selectScopes(r control.Repository, sha string, paths []string) ([]selectedS
 		}
 		v, ok := r.ScopedVersion(group.Name, sha)
 		if !ok {
-			return nil, contract.Fail("SCOPE_NOT_READY", "Group "+group.Name+" has not synchronized commit "+sha+"; synchronize that group first.", 409)
+			return nil, contract.Fail("SCOPE_NOT_READY", groupLabel(group.Name)+" has not synchronized commit "+sha+"; synchronize that group first.", 409)
 		}
 		out = append(out, selectedScope{name: group.Name, paths: coverage, version: v})
 	}
@@ -121,10 +156,19 @@ func pathFilter(q string, paths []string) string {
 // here, never supplied by the caller.
 func (s *Service) Search(ctx context.Context, name string, req contract.SearchRequest) (out any, err error) {
 	start := time.Now()
+	stagetime.Enter(ctx, "search")
 	revision := req.Revision
+	// A search answered by scanning Git is counted apart, so its latency does
+	// not blur indexed search's.
+	op := "search"
 	defer func() {
-		s.metrics.Observe(name, "search", start, err != nil)
-		s.logQuery(ctx, name, "search", start, map[string]any{"revision": revision, "pattern": req.Pattern, "fixed_strings": req.FixedStrings, "ignore_case": req.IgnoreCase, "glob": req.Glob, "paths": req.Paths, "output": req.Output}, err)
+		failed, warned := outcome(err)
+		kind := "branch"
+		if prepareSHA.MatchString(revision) {
+			kind = "sha"
+		}
+		s.metrics.ObserveSearch(name, op, kind, start, failed, warned)
+		s.logQuery(ctx, name, op, start, map[string]any{"revision": revision, "pattern": req.Pattern, "fixed_strings": req.FixedStrings, "ignore_case": req.IgnoreCase, "glob": req.Glob, "paths": req.Paths, "output": req.Output}, err)
 	}()
 	if req.Output != "" && req.Output != "content" && req.Output != "files" {
 		return nil, contract.Fail("INVALID_OUTPUT", "output must be content or files.", 400)
@@ -139,8 +183,62 @@ func (s *Service) Search(ctx context.Context, name string, req contract.SearchRe
 	if e != nil {
 		return nil, e
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	// Answers, in order: (1) the commit's own index; (2) hybrid: a nearby
+	// indexed commit plus the files that differ, exact and fast; (3) for a
+	// branch, the branch's last indexed head (ServedHead); (4) scanning the
+	// commit's files; (5) REVISION_NOT_SEARCHABLE.
+	indexed := func(readyHead bool, v *control.Version) (any, error) {
+		stagetime.Enter(ctx, "lock_wait")
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		stagetime.Enter(ctx, "search_indexed")
+		return s.searchIndexedAt(ctx, name, revision, q, options, paths, v, readyHead)
+	}
+	var v control.Version
+	out, err = indexed(false, &v)
+	if err == nil || v.Commit == "" || !indexMissing(err) {
+		return out, err
+	}
+	stagetime.Enter(ctx, "search_hybrid")
+	if hybrid, ok := s.searchHybrid(ctx, name, req, pattern, q, options, paths); ok {
+		op = "search_hybrid"
+		return hybrid, nil
+	}
+	if v.Branch != "" {
+		var ready control.Version
+		if out, err = indexed(true, &ready); err == nil || !indexMissing(err) {
+			return out, err
+		}
+	}
+	if s.Git == nil {
+		return out, err
+	}
+	// No index answers this commit here: scan its Git contents, without
+	// holding the service lock.
+	op = "search_unindexed"
+	stagetime.Enter(ctx, "search_unindexed")
+	return s.searchUnindexed(ctx, name, req, pattern, paths)
+}
+
+// indexMissing reports the refusals an unindexed scan can still answer: the
+// commit is synchronized but its index is not built or loaded here.
+func indexMissing(err error) bool {
+	switch errorCode(err) {
+	case "INDEX_NOT_READY", "SCOPE_NOT_READY":
+		return true
+	}
+	return false
+}
+
+// searchIndexed answers from the index (or a branch's ready head); v is the
+// version it tried. The caller holds s.mu.
+func (s *Service) searchIndexed(ctx context.Context, name, revision, q string, options zoektclient.DisplayOptions, paths []string, tried *control.Version) (any, error) {
+	return s.searchIndexedAt(ctx, name, revision, q, options, paths, tried, true)
+}
+
+// searchIndexedAt answers from the index of revision; readyHead lets a branch
+// request fall back to the branch's ready head.
+func (s *Service) searchIndexedAt(ctx context.Context, name, revision, q string, options zoektclient.DisplayOptions, paths []string, tried *control.Version, readyHead bool) (any, error) {
 	r, e := s.Repo(ctx, name)
 	if e != nil {
 		return nil, e
@@ -149,35 +247,58 @@ func (s *Service) Search(ctx context.Context, name string, req contract.SearchRe
 	if e != nil {
 		return nil, e
 	}
-	r, e = s.contentRepository(r, v.Commit)
-	if e != nil {
-		return nil, e
-	}
-	scopes, e := selectScopes(r, v.Commit, paths)
-	if e != nil {
-		return nil, e
-	}
-	targets := make([]zoektclient.Target, 0, len(scopes))
-	coverage := []string{}
-	groups := []string{}
+	*tried = v
+	base := r
+	var scopes []selectedScope
+	var targets []zoektclient.Target
+	var coverage, groups []string
 	docs := 0
-	for _, scope := range scopes {
-		if scope.version.Generation == 0 || scope.version.LinkUnavailable {
-			return nil, contract.Fail("INDEX_NOT_READY", "Group "+scope.name+" is not indexed at "+v.Commit+"; request preparation for this commit.", 409)
+	// The newest head answers when this instance can search it; otherwise a
+	// branch request answers from the branch's ready head (still indexing,
+	// or published by another instance and not loaded here yet).
+	answer := func(at control.Version) error {
+		var e error
+		if r, e = s.contentRepository(base, at.Commit); e != nil {
+			return e
 		}
-		target := zoektclient.Target{Repo: name, Commit: v.Commit, RepositoryID: scope.version.Generation, Group: scope.name}
-		loaded, e := s.Engine.Loaded(ctx, target, scope.version.Shards, scope.version.Files)
-		if e != nil {
-			return nil, e
+		if scopes, e = selectScopes(r, at.Commit, paths); e != nil {
+			return e
 		}
-		if !loaded {
-			return nil, contract.Fail("INDEX_NOT_READY", "A selected group's complete index is not loaded.", 409)
+		targets, coverage, groups, docs = make([]zoektclient.Target, 0, len(scopes)), []string{}, []string{}, 0
+		for _, scope := range scopes {
+			if scope.version.Generation == 0 || scope.version.LinkUnavailable {
+				return contract.Fail("INDEX_NOT_READY", groupLabel(scope.name)+" is not indexed at "+at.Commit+"; request preparation for this commit.", 409)
+			}
+			target := zoektclient.Target{Repo: name, Commit: at.Commit, RepositoryID: scope.version.Generation, Group: scope.name}
+			loaded, e := s.Engine.Loaded(ctx, target, scope.version.Shards, scope.version.Files)
+			if e != nil {
+				return e
+			}
+			if !loaded {
+				return contract.Fail("INDEX_NOT_READY", "A selected group's complete index is not loaded.", 409)
+			}
+			targets = append(targets, target)
+			coverage = append(coverage, scope.paths...)
+			groups = append(groups, scope.name)
+			docs += scope.version.Files
 		}
-		targets = append(targets, target)
-		coverage = append(coverage, scope.paths...)
-		groups = append(groups, scope.name)
-		docs += scope.version.Files
+		v = at
+		return nil
 	}
+	if readyHead {
+		e = withReadyFallback(base, v, answer)
+	} else {
+		e = answer(v)
+	}
+	if e != nil {
+		return nil, e
+	}
+	return s.runIndexedSearch(ctx, name, r, v, scopes, targets, coverage, groups, docs, q, options, paths)
+}
+
+// runIndexedSearch searches the given engine targets (one per selected scope)
+// and returns the answer in the query API's shape for version v.
+func (s *Service) runIndexedSearch(ctx context.Context, name string, r control.Repository, v control.Version, scopes []selectedScope, targets []zoektclient.Target, coverage, groups []string, docs int, q string, options zoektclient.DisplayOptions, paths []string) (any, error) {
 	// Monorepo snapshots are already physically restricted. Only add a query
 	// predicate for an explicit narrower request, preserving the query budget.
 	if len(paths) > 0 {
@@ -246,6 +367,9 @@ func (s *Service) Search(ctx context.Context, name string, req contract.SearchRe
 	meta := map[string]any{"Protocol": "zoekt-single-repo-v1", "Status": state, "Partial": partial, "Truncated": truncated, "Commit": v.Commit, "Repository": name, "Coverage": map[string]any{"Profile": "text-no-ctags", "IndexedDocuments": docs, "CompleteRepository": false, "IndexMode": r.EffectiveIndexMode(), "Paths": coverage, "Groups": groups}}
 	for k, value := range linkCoverage(scopes) {
 		meta["Coverage"].(map[string]any)[k] = value
+	}
+	if v.Served != nil {
+		meta["ServedHead"] = v.Served
 	}
 	if e := canonicalSearchFiles(native, targets, scopes); e != nil {
 		return nil, e

@@ -6,14 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/secretstore"
 	"os"
 	"path/filepath"
 	"sync"
 
+	"github.com/context4ai/sourcegraph/internal/secretstore"
+
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 var missing = errors.New("credential not configured")
@@ -124,10 +126,34 @@ func (s *FileStore) Save(_ context.Context, r Record, expected int64) error {
 	return nil
 }
 
+// Clear deletes every credential by _id (some MongoDB deployments refuse a
+// delete without a filter).
 func (s MongoStore) Clear(ctx context.Context) error {
-	_, err := s.Collection.DeleteMany(ctx, bson.M{})
+	cur, err := s.Collection.Find(ctx, bson.M{}, options.Find().SetProjection(bson.M{"_id": 1}))
 	if err != nil {
 		return unavailable
+	}
+	var ids []string
+	for cur.Next(ctx) {
+		var d struct {
+			ID string `bson:"_id"`
+		}
+		if err = cur.Decode(&d); err != nil {
+			break
+		}
+		ids = append(ids, d.ID)
+	}
+	if err == nil {
+		err = cur.Err()
+	}
+	cur.Close(ctx)
+	if err != nil {
+		return unavailable
+	}
+	for _, id := range ids {
+		if _, err = s.Collection.DeleteOne(ctx, bson.M{"_id": id}); err != nil {
+			return unavailable
+		}
 	}
 	return nil
 }
@@ -150,4 +176,12 @@ func (s MongoStore) EncryptionKey(ctx context.Context, seed func() ([]byte, erro
 		return nil, e
 	}
 	return v.Key(), nil
+}
+
+// Delete removes one record.
+func (s MongoStore) Delete(ctx context.Context, id string) error {
+	if _, err := s.Collection.DeleteOne(ctx, bson.M{"_id": id}); err != nil {
+		return unavailable
+	}
+	return nil
 }

@@ -18,7 +18,14 @@ type Service struct {
 	store   Store
 	mu      sync.Mutex
 	current atomic.Pointer[Snapshot]
+	// loaded is when current was last read from the database. Several
+	// instances share the settings, so each use reads them again unless they
+	// were read within readInterval (one request uses them several times).
+	loaded    atomic.Int64
+	reloading sync.Mutex
 }
+
+const readInterval = time.Second
 
 // New loads a complete validated snapshot before exposing the service. The seed
 // affects absent documents only; a failed initial load fails initialization.
@@ -32,6 +39,9 @@ func New(ctx context.Context, store Store, publicReadSeed bool) (*Service, error
 		{Name: RepositoryDefaultsName, Revision: 1, Values: map[string]any{"git_timeout_minutes": 15, "retention_mode": "days", "retention_days": 30, "retention_count": 20}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
 		{Name: AccessName, Revision: 1, Values: map[string]any{"public_read": publicReadSeed, "allow_registration": false, "registration_notice_zh": DefaultNoticeZH, "registration_notice_en": DefaultNoticeEN, "allow_user_repositories": false}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
 		{Name: CodeSourceName, Revision: 1, Values: map[string]any{"name": "", "host": "", "username": ""}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
+		{Name: AppearanceName, Revision: 1, Values: map[string]any{"site_name": ""}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
+		{Name: GitHubProxyName, Revision: 1, Values: map[string]any{"enabled": false, "env": DefaultGitHubProxyEnv}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
+		{Name: StorageName, Revision: 1, Values: map[string]any{"capacity_gib": int64(DefaultStorageCapacityGiB)}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
 	}
 	for _, r := range records {
 		if err := store.Ensure(ctx, r); err != nil {
@@ -45,7 +55,15 @@ func New(ctx context.Context, store Store, publicReadSeed bool) (*Service, error
 }
 
 // Snapshot returns a value copy; callers cannot mutate the cached policy.
+// It reads the database again when the copy is older than readInterval; if
+// the database is unavailable the last copy read is used.
 func (s *Service) Snapshot() Snapshot {
+	if time.Since(time.Unix(0, s.loaded.Load())) > readInterval && s.reloading.TryLock() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.Refresh(ctx)
+		cancel()
+		s.reloading.Unlock()
+	}
 	if v := s.current.Load(); v != nil {
 		return *v
 	}
@@ -53,6 +71,30 @@ func (s *Service) Snapshot() Snapshot {
 }
 func (s *Service) GitTimeoutMinutes() int {
 	return s.Snapshot().RepositoryDefaults.Values.GitTimeoutMinutes
+}
+
+// GitHubProxyEnv is the proxy environment for GitHub Git commands, or nil when off.
+func (s *Service) GitHubProxyEnv() []string {
+	v := s.Snapshot().GitHubProxy.Values
+	if !v.Enabled {
+		return nil
+	}
+	env, err := ParseProxyEnv(v.Env)
+	if err != nil {
+		return nil
+	}
+	return env
+}
+
+// StorageCapacity is the storage allocated to this service, and whether an
+// administrator set it (false: the default).
+func (s *Service) StorageCapacity() (uint64, bool) {
+	section := s.Snapshot().Storage
+	gib := section.Values.CapacityGiB
+	if gib < 1 {
+		gib = DefaultStorageCapacityGiB
+	}
+	return uint64(gib) << 30, section.Revision > 1
 }
 
 func (s *Service) PublicRead() bool { return s.Snapshot().Access.Values.PublicRead }
@@ -85,7 +127,16 @@ func (s *Service) Refresh(ctx context.Context) error {
 		return errors.New("site settings revision moved backwards")
 	}
 	s.current.Store(&next)
+	s.loaded.Store(time.Now().UnixNano())
 	return nil
+}
+
+// cached is the last copy without reading the database (callers holding mu).
+func (s *Service) cached() Snapshot {
+	if v := s.current.Load(); v != nil {
+		return *v
+	}
+	return Snapshot{}
 }
 
 func (s *Service) RunRefresh(ctx context.Context, log *slog.Logger) {
@@ -127,7 +178,7 @@ func (s *Service) Update(ctx context.Context, section string, revision int64, da
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.Snapshot()
+	next := s.cached()
 	if section == RepositoryDefaultsName {
 		var fields map[string]json.RawMessage
 		_ = json.Unmarshal(data, &fields) // decodeValues has already validated the object.
@@ -139,10 +190,17 @@ func (s *Service) Update(ctx context.Context, section string, revision int64, da
 		return Record{}, contract.Fail("SETTINGS_UNAVAILABLE", "Site settings are not initialized.", 503)
 	}
 	knownRevision := next.Access.Revision
-	if section == RepositoryDefaultsName {
+	switch section {
+	case RepositoryDefaultsName:
 		knownRevision = next.RepositoryDefaults.Revision
-	} else if section == CodeSourceName {
+	case CodeSourceName:
 		knownRevision = next.CodeSource.Revision
+	case AppearanceName:
+		knownRevision = next.Appearance.Revision
+	case GitHubProxyName:
+		knownRevision = next.GitHubProxy.Revision
+	case StorageName:
+		knownRevision = next.Storage.Revision
 	}
 	if revision < knownRevision {
 		return Record{}, contract.Fail("SETTINGS_REVISION_CONFLICT", "Settings changed; reload this section before saving.", 412)

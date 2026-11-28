@@ -34,6 +34,7 @@ type people struct {
 	sessions map[string]sso.Session
 	keys     map[string]sso.APIKey
 	access   sso.AccessControl
+	finds    int // FindAPIKey calls
 }
 
 func (p *people) GetAccess(context.Context) (sso.AccessControl, error) { return p.access, nil }
@@ -81,6 +82,7 @@ func (p *people) DeleteSession(context.Context, string) error { return nil }
 func (p *people) FindAPIKey(_ context.Context, hash string) (sso.APIKey, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.finds++
 	if k, ok := p.keys[hash]; ok {
 		return k, nil
 	}
@@ -136,6 +138,7 @@ type site struct {
 	settings *sitesettings.Service
 	db       *repositories
 	people   *people
+	svc      *service.Service
 	// access is what the registration access check answers; nil means reachable.
 	access error
 }
@@ -154,6 +157,10 @@ func fakeIssuer(t *testing.T) {
 }
 
 func newSite(t *testing.T, users map[string]string, admins ...string) *site {
+	return newSiteWith(t, config.Defaults(), users, admins...)
+}
+
+func newSiteWith(t *testing.T, c config.Config, users map[string]string, admins ...string) *site {
 	fakeIssuer(t)
 	store := &people{users: map[string]sso.User{}, sessions: map[string]sso.Session{}, access: sso.AccessControl{ID: "website", Revision: 1, AdminIDs: admins}}
 	for name, id := range users {
@@ -179,7 +186,7 @@ func newSite(t *testing.T, users map[string]string, admins ...string) *site {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
-	st := &site{t: t, handler: RuntimeWithSettings(config.Defaults(), slog.New(slog.NewTextHandler(io.Discard, nil)), s, strings.Repeat("t", 32), settings, auth), settings: settings, db: db, people: store}
+	st := &site{t: t, handler: RuntimeWithSettings(c, slog.New(slog.NewTextHandler(io.Discard, nil)), s, strings.Repeat("t", 32), settings, auth), settings: settings, db: db, people: store, svc: s}
 	s.AccessCheck = func(context.Context, string, string) error { return st.access }
 	return st
 }
@@ -219,7 +226,7 @@ func (s *site) allowUsers(on bool) {
 	}
 }
 
-const register = `{"name":"context4ai/agent-graph","policy":{"branches":["main"],"count":10},"code_provider":"github"}`
+const register = `{"name":"context4ai/agent-graph","policy":{"branches":["main"],"count":10},"code_provider":"github","public_read":true}`
 
 func TestOrdinaryUsersRegisterAndManageTheirRepositories(t *testing.T) {
 	admin, alice, bob := hexID("admin"), hexID("alice"), hexID("bob")
@@ -282,6 +289,18 @@ func TestOrdinaryUsersRegisterAndManageTheirRepositories(t *testing.T) {
 	if code, view := s.call("", "GET", "/sourcegraph/v1/repo/availability"+q, ""); code != 200 || view["creator"] != nil || view["managers"] != nil || view["can_manage"] != false {
 		t.Fatalf("anonymous view: %d %v", code, view)
 	}
+	// Without an explicit choice a repository is public: anonymous visitors
+	// see it, and only its registrant may manage it.
+	if code, body := s.call(alice, "POST", "/sourcegraph/api/admin/v1/repos", `{"name":"context4ai/default-policy","policy":{"branches":["main"],"count":10},"code_provider":"github"}`, "Idempotency-Key", "register-default"); code != 202 || body["public_read"] != nil {
+		t.Fatalf("default policy registration: %d %v", code, body)
+	}
+	dq := "?repo=context4ai%2Fdefault-policy"
+	if code, _ := s.call("", "GET", "/sourcegraph/v1/repo/availability"+dq, ""); code != 200 {
+		t.Fatalf("anonymous cannot see a public repository: %d", code)
+	}
+	if code, view := s.call(bob, "GET", "/sourcegraph/v1/repo/availability"+dq, ""); code != 200 || view["can_manage"] != false {
+		t.Fatalf("signed-in view of a public repository: %d %v", code, view)
+	}
 
 	// Repository-scoped management: bob is refused, alice and the admin pass the gate.
 	cancel := `{"job_id":"missing"}`
@@ -306,8 +325,8 @@ func TestOrdinaryUsersRegisterAndManageTheirRepositories(t *testing.T) {
 		t.Fatalf("PATCH response must keep the repository view: %d %v", code, saved)
 	}
 	// Site-wide administration stays admin-only.
-	if code, _ := s.call(alice, "GET", "/sourcegraph/api/admin/v1/instances", ""); code != 403 {
-		t.Fatalf("instances for a repository manager: %d", code)
+	if code, _ := s.call(alice, "GET", "/sourcegraph/api/admin/settings", ""); code != 403 {
+		t.Fatalf("site settings for a repository manager: %d", code)
 	}
 
 	// Managers add and remove managers, including themselves.

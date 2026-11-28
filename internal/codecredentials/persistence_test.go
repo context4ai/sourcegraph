@@ -2,10 +2,11 @@ package codecredentials
 
 import (
 	"context"
-	"github.com/context4ai/sourcegraph/internal/sqlstore"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/context4ai/sourcegraph/internal/sqlstore"
 )
 
 func TestDatabaseImportsLegacyKeyAndSurvivesHostReplacement(t *testing.T) {

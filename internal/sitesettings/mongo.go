@@ -37,7 +37,7 @@ func (m *MongoStore) Load(ctx context.Context) ([]Record, error) {
 	if m.DB == nil {
 		return nil, ErrUnavailable
 	}
-	cursor, err := m.collection().Find(ctx, bson.M{"_id": bson.M{"$in": []string{RepositoryDefaultsName, AccessName, CodeSourceName}}}, options.Find().SetLimit(3))
+	cursor, err := m.collection().Find(ctx, bson.M{"_id": bson.M{"$in": []string{RepositoryDefaultsName, AccessName, CodeSourceName, AppearanceName, GitHubProxyName, StorageName}}}, options.Find().SetLimit(6))
 	if err != nil {
 		return nil, ErrUnavailable
 	}

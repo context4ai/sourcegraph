@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/context4ai/sourcegraph/internal/codecredentials"
 	"github.com/context4ai/sourcegraph/internal/codesources"
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
@@ -60,7 +61,7 @@ func (s *Service) CheckAccess(ctx context.Context, name, provider string) error 
 	}
 	defer cleanup()
 	r := control.Repository{Name: name, CodeProvider: provider, CodeHost: source.Host, CreatorID: identity.UserID(ctx)}
-	err = s.withGitCredential(ctx, r, func(token string) error {
+	err = s.withGitCredentialPolicy(ctx, r, codecredentials.Policy{}, func(token string) error {
 		o := s.fetchOptions(r, token)
 		o.CheckGrowth = nil
 		return s.Git.CheckRemoteAccess(ctx, dir, name, o)

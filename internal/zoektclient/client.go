@@ -19,6 +19,7 @@ import (
 
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/gitstore"
+	"github.com/sourcegraph/zoekt"
 )
 
 const MaxResponseBytes = 2 << 20
@@ -42,7 +43,11 @@ type Target struct {
 type Client struct {
 	endpoint string
 	http     *http.Client
+	local    *Local
 }
+
+// Local returns the in-process engine, or nil for a zoekt-webserver client.
+func (c *Client) Local() *Local { return c.local }
 
 func New(endpoint string) (*Client, error) {
 	u, err := url.Parse(endpoint)
@@ -60,7 +65,13 @@ func New(endpoint string) (*Client, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("engine redirects are disabled") },
 	}}, nil
 }
-func (c *Client) Close() { c.http.CloseIdleConnections() }
+func (c *Client) Close() {
+	if c.local != nil {
+		c.local.Close()
+		return
+	}
+	c.http.CloseIdleConnections()
+}
 
 // Search validates every match and bounds the native Result projection.
 // It does not interpret an empty result as index readiness or complete coverage.
@@ -72,7 +83,20 @@ func (c *Client) Search(ctx context.Context, target Target, query string) (json.
 type DisplayOptions struct {
 	FilesOnly bool
 	Pattern   *Pattern
+	// ExcludePaths drops these exact file paths before matching (paths whose
+	// contents changed since the indexed commit; hybrid search answers them
+	// from the target commit). The engine's own limits then apply to the
+	// remaining files only.
+	ExcludePaths []string
+	// MixedCommits lets the targets be at different commits (hybrid search:
+	// each monorepo group answers from its own base). Every result is still
+	// checked against its own target's commit.
+	MixedCommits bool
 }
+
+// MaxRemoteExcludePaths bounds exclusions sent to a remote engine as a query
+// term; the in-process engine takes a file-name set of any size.
+const MaxRemoteExcludePaths = 200
 
 func (c *Client) SearchMany(ctx context.Context, targets []Target, query string) (json.RawMessage, error) {
 	return c.SearchManyWithOptions(ctx, targets, query, DisplayOptions{})
@@ -84,7 +108,7 @@ func (c *Client) SearchManyWithOptions(ctx context.Context, targets []Target, qu
 	identities := map[uint32]Target{}
 	ids := make([]uint32, 0, len(targets))
 	for _, target := range targets {
-		if target.Validate() != nil || target.Repo != targets[0].Repo || target.Commit != targets[0].Commit {
+		if target.Validate() != nil || target.Repo != targets[0].Repo || (target.Commit != targets[0].Commit && !options.MixedCommits) {
 			return nil, fail("INVALID_ENGINE_TARGET", "Groups must use the same repository and commit.", 500, false)
 		}
 		if _, exists := identities[target.RepositoryID]; exists {
@@ -116,7 +140,7 @@ func (c *Client) SearchManyWithOptions(ctx context.Context, targets []Target, qu
 		budgets = []displayBudget{{100, 1000, 2, false}, {20, 100, 0, false}}
 	}
 	for attempt, budget := range budgets {
-		result, err := c.searchAttempt(ctx, identities, ids, query, budget)
+		result, err := c.searchAttempt(ctx, identities, ids, query, budget, options.ExcludePaths)
 		var ce *contract.Error
 		if errors.As(err, &ce) && ce.Code == "ENGINE_RESPONSE_TOO_LARGE" {
 			continue
@@ -170,11 +194,67 @@ type displayBudget struct {
 	filesOnly                    bool
 }
 
-func (c *Client) searchAttempt(ctx context.Context, identities map[uint32]Target, ids []uint32, query string, budget displayBudget) (json.RawMessage, error) {
+func (c *Client) searchAttempt(ctx context.Context, identities map[uint32]Target, ids []uint32, query string, budget displayBudget, exclude []string) (json.RawMessage, error) {
 	if budget.filesOnly {
 		// This changes only the returned projection, not the matching predicate.
 		// It also handles one minified line larger than the whole wire budget.
 		query = "type:file ( " + query + " )"
+	}
+	data, err := c.searchRaw(ctx, ids, query, budget, exclude)
+	if err != nil {
+		return nil, err
+	}
+	var envelope struct{ Result json.RawMessage }
+	if json.Unmarshal(data, &envelope) != nil || len(envelope.Result) == 0 || bytes.Equal(envelope.Result, []byte("null")) {
+		return nil, fail("ENGINE_RESPONSE_INVALID", "Search engine response was invalid.", 502, false)
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(envelope.Result, &fields) != nil || fields["Files"] == nil {
+		return nil, fail("ENGINE_RESPONSE_INVALID", "Search engine response was invalid.", 502, false)
+	}
+	var result struct {
+		Files []struct {
+			Repository   string
+			RepositoryID uint32
+			Version      string
+			FileName     string
+		}
+	}
+	if json.Unmarshal(envelope.Result, &result) != nil || len(result.Files) > 100 {
+		return nil, fail("ENGINE_RESPONSE_INVALID", "Search engine response was invalid.", 502, false)
+	}
+	for _, match := range result.Files {
+		target, ok := identities[match.RepositoryID]
+		if !ok || match.Repository != target.EngineName() || match.RepositoryID != target.RepositoryID || match.Version != target.Commit || gitstore.ValidatePath(match.FileName, false) != nil {
+			return nil, fail("ENGINE_VERSION_MISMATCH", "Search results did not match the requested generation.", 502, false)
+		}
+	}
+	return envelope.Result, nil
+}
+
+func (c *Client) searchRaw(ctx context.Context, ids []uint32, query string, budget displayBudget, exclude []string) ([]byte, error) {
+	if c.local != nil {
+		data, err := c.local.searchExcluding(ctx, ids, query, exclude, &zoekt.SearchOptions{MaxWallTime: time.Second, MaxDocDisplayCount: budget.files, ShardMaxMatchCount: 10000, TotalMaxMatchCount: 10000, MaxMatchDisplayCount: budget.matches, NumContextLines: budget.contextLines})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		if len(data) > MaxResponseBytes {
+			return nil, fail("ENGINE_RESPONSE_TOO_LARGE", "Search response exceeded the budget.", 502, false)
+		}
+		return data, nil
+	}
+	if len(exclude) > 0 {
+		if len(exclude) > MaxRemoteExcludePaths {
+			return nil, fail("ENGINE_EXCLUDE_TOO_LARGE", "Too many excluded paths for the remote engine.", 500, false)
+		}
+		quoted := make([]string, len(exclude))
+		for i, p := range exclude {
+			quoted[i] = regexp.QuoteMeta(p)
+		}
+		query = "( " + query + " ) -f:" + QuoteQuery("^(?:"+strings.Join(quoted, "|")+")$")
 	}
 	body, _ := json.Marshal(struct {
 		Q       string
@@ -214,32 +294,7 @@ func (c *Client) searchAttempt(ctx context.Context, identities map[uint32]Target
 	if len(data) > MaxResponseBytes {
 		return nil, fail("ENGINE_RESPONSE_TOO_LARGE", "Search response exceeded the budget.", 502, false)
 	}
-	var envelope struct{ Result json.RawMessage }
-	if json.Unmarshal(data, &envelope) != nil || len(envelope.Result) == 0 || bytes.Equal(envelope.Result, []byte("null")) {
-		return nil, fail("ENGINE_RESPONSE_INVALID", "Search engine response was invalid.", 502, false)
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(envelope.Result, &fields) != nil || fields["Files"] == nil {
-		return nil, fail("ENGINE_RESPONSE_INVALID", "Search engine response was invalid.", 502, false)
-	}
-	var result struct {
-		Files []struct {
-			Repository   string
-			RepositoryID uint32
-			Version      string
-			FileName     string
-		}
-	}
-	if json.Unmarshal(envelope.Result, &result) != nil || len(result.Files) > 100 {
-		return nil, fail("ENGINE_RESPONSE_INVALID", "Search engine response was invalid.", 502, false)
-	}
-	for _, match := range result.Files {
-		target, ok := identities[match.RepositoryID]
-		if !ok || match.Repository != target.EngineName() || match.RepositoryID != target.RepositoryID || match.Version != target.Commit || gitstore.ValidatePath(match.FileName, false) != nil {
-			return nil, fail("ENGINE_VERSION_MISMATCH", "Search results did not match the requested generation.", 502, false)
-		}
-	}
-	return envelope.Result, nil
+	return data, nil
 }
 
 func fail(code, message string, status int, retryable bool) error {

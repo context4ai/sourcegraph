@@ -4,13 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
 	"github.com/context4ai/sourcegraph/internal/identity"
 	"github.com/context4ai/sourcegraph/internal/querylog"
-	"time"
 
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
 	"github.com/context4ai/sourcegraph/internal/gitstore"
+	"github.com/context4ai/sourcegraph/internal/stagetime"
 )
 
 const (
@@ -34,6 +36,7 @@ type ReadManyItem struct {
 type ReadManyResult struct {
 	Repository    string
 	Commit        string
+	ServedHead    *contract.ServedHead `json:",omitempty"`
 	Items         []ReadManyItem
 	ReturnedBytes int
 	ReturnedLines int
@@ -59,9 +62,14 @@ func readManyBudgetError() *ReadManyError {
 // Item failures do not spend content budget. A cancellation returns the items
 // completed so far and stops launching work for later items.
 func (s *Service) ReadMany(ctx context.Context, name, revision string, requests []contract.ReadItemRequest) (out ReadManyResult, err error) {
-	started, failed := time.Now(), false
+	// failed is an item the service could not read; itemWarned an item refused
+	// only for what the caller asked (see contract.IsCallerCode).
+	started, failed, itemWarned := time.Now(), false, false
+	ctx = stagetime.Continue(ctx, started, "lock_wait")
 	defer func() {
-		s.metrics.Observe(name, "read_many", started, failed || err != nil)
+		errored, warned := outcome(err)
+		failed = failed || errored
+		s.metrics.Observe(name, "read_many", started, failed, (warned || itemWarned) && !failed)
 		problem := err
 		issues := []map[string]any{}
 		batch := querylog.BatchSummary{Total: len(requests)}
@@ -76,12 +84,16 @@ func (s *Service) ReadMany(ctx context.Context, name, revision string, requests 
 				batch.Failed++
 				item.Error.Message = fmt.Sprintf("Item %d: %s", i+1, item.Error.Message)
 				issues = append(issues, map[string]any{"item": i, "item_number": i + 1, "code": item.Error.Code, "message": item.Error.Message})
-				if problem == nil {
+				// The logged code is the first service failure, else the first
+				// item's, so the entry's level matches the statistics.
+				if problem == nil || (contract.IsWarning(problem) && !contract.IsCallerCode(item.Error.Code)) {
 					problem = contract.Fail(item.Error.Code, item.Error.Message, 422)
 				}
 			}
 		}
 		s.QueryLogs.RecordBatch(ctx, s.boot, identity.Actor(ctx), name, started, map[string]any{"revision": revision, "resolved_commit": out.Commit, "items": requests, "failures": issues}, problem, batch)
+		// A batch with failed items is in the query log, not a slow success.
+		s.noteSlowRead(ctx, name, "read_many", started, problem)
 	}()
 	out = ReadManyResult{Repository: name, Items: []ReadManyItem{}}
 	defer func() {
@@ -121,21 +133,40 @@ func (s *Service) ReadMany(ctx context.Context, name, revision string, requests 
 	if err = ctx.Err(); err != nil {
 		return out, err
 	}
+	stagetime.Enter(ctx, "repository")
 	r, err := s.Repo(ctx, name)
 	if err != nil {
 		return out, err
 	}
+	stagetime.Enter(ctx, "select")
 	v, err := eligible(r, revision)
 	if err != nil {
 		return out, err
 	}
 	if r.EffectiveIndexMode() == control.IndexModeMonorepo {
-		r, err = s.contentRepository(r, v.Commit)
+		// A branch whose newest head cannot serve these paths here yet reads
+		// all of them from its ready head; otherwise failures stay per item.
+		base := r
+		paths := []string{}
+		for _, q := range requests {
+			if gitstore.ValidateReadRange(q.Path, q.StartLine, q.EndLine) == nil {
+				paths = append(paths, q.Path)
+			}
+		}
+		v = readyFor(base, v, func(at control.Version) error {
+			loaded, e := s.contentRepository(base, at.Commit)
+			if e != nil {
+				return e
+			}
+			return s.contentReady(loaded, at.Commit, paths)
+		})
+		r, err = s.contentRepository(base, v.Commit)
 		if err != nil {
 			return out, err
 		}
 	}
 	out.Commit = v.Commit
+	out.ServedHead = v.Served
 	type cachedReader struct {
 		reader *gitstore.Reader
 		err    error
@@ -145,6 +176,7 @@ func (s *Service) ReadMany(ctx context.Context, name, revision string, requests 
 		if err = ctx.Err(); err != nil {
 			return out, err
 		}
+		stagetime.Enter(ctx, "scope")
 		item := ReadManyItem{Request: q}
 		itemBytes, itemLines := 0, 0
 		remainingBytes, remainingLines := MaxReadManyBytes-out.ReturnedBytes, MaxReadManyLines-out.ReturnedLines
@@ -159,6 +191,7 @@ func (s *Service) ReadMany(ctx context.Context, name, revision string, requests 
 			} else {
 				cached, exists := readers[scope.name]
 				if !exists {
+					stagetime.Enter(ctx, "git_open")
 					g, openErr := s.scopeStore(name, scope)
 					if openErr == nil {
 						cached.reader, openErr = g.OpenReader(ctx, name, v.Commit)
@@ -194,7 +227,13 @@ func (s *Service) ReadMany(ctx context.Context, name, revision string, requests 
 		if err = ctx.Err(); err != nil {
 			return out, err
 		}
-		failed = failed || item.Error != nil
+		if item.Error != nil {
+			if contract.IsCallerCode(item.Error.Code) {
+				itemWarned = true
+			} else {
+				failed = true
+			}
+		}
 		out.Items = append(out.Items, item)
 		out.ReturnedBytes += itemBytes
 		out.ReturnedLines += itemLines

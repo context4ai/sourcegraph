@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -14,10 +13,14 @@ import (
 )
 
 type Change struct {
-	Path           string
-	ChangeKind     string
-	OldOID         string
-	NewOID         string
+	Path       string
+	ChangeKind string
+	OldOID     string
+	NewOID     string
+	// OldMode and NewMode (e.g. 100644, 120000 symlink, 160000 submodule)
+	// are returned by metadata-only diffs; patch diffs leave them out.
+	OldMode        string `json:",omitempty"`
+	NewMode        string `json:",omitempty"`
 	Binary         bool
 	Patch          string
 	PatchTruncated bool
@@ -122,7 +125,7 @@ func (s *Store) Changes(ctx context.Context, repo, base, head string) ([]Change,
 		if err = ValidatePath(path, false); err != nil {
 			return nil, contract.Fail("UNSUPPORTED_PATH_ENCODING", "Diff path cannot be represented.", 422)
 		}
-		changes = append(changes, Change{Path: path, ChangeKind: fields[4], OldOID: fields[2], NewOID: fields[3]})
+		changes = append(changes, Change{Path: path, ChangeKind: fields[4], OldOID: fields[2], NewOID: fields[3], OldMode: strings.TrimPrefix(fields[0], ":"), NewMode: fields[1]})
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	return changes, nil
@@ -156,6 +159,7 @@ func (s *Store) PatchChanges(ctx context.Context, repo, base, head string, selec
 		c.Patch = ""
 		c.Binary = false
 		c.PatchTruncated = false
+		c.OldMode, c.NewMode = "", "" // patch diffs keep their original fields
 		// Neither operation can execute repository-provided diff drivers or fetch.
 		stat, e := s.run(ctx, p, 16384, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", base, head, "--", c.Path)
 		if e != nil {
@@ -167,17 +171,22 @@ func (s *Store) PatchChanges(ctx context.Context, repo, base, head string, selec
 			if remaining < limit {
 				limit = remaining
 			}
-			patch, e := s.run(ctx, p, limit, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--submodule=short", "--unified=3", base, head, "--", c.Path)
+			patch, truncated, e := s.runPrefix(ctx, p, limit, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--submodule=short", "--unified=3", base, head, "--", c.Path)
 			if e != nil {
-				var ce *contract.Error
-				if errors.As(e, &ce) && ce.Code == "GIT_OUTPUT_LIMIT" {
-					c.PatchTruncated = true
-					remaining -= limit
+				return nil, remaining, e
+			}
+			if truncated {
+				// A patch over its share returns its first whole lines; only
+				// what is returned is taken from the page budget.
+				c.PatchTruncated = true
+				if i := bytes.LastIndexByte(patch, '\n'); i >= 0 {
+					patch = patch[:i+1]
 				} else {
-					return nil, remaining, e
+					patch = nil
 				}
-			} else if !utf8.Valid(patch) {
-				c.Binary = true
+			}
+			if !utf8.Valid(patch) {
+				c.Binary, c.PatchTruncated = true, false
 			} else {
 				c.Patch = string(patch)
 				remaining -= len(patch)

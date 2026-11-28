@@ -83,7 +83,8 @@ func TestEligibleDefaultAndRepositoryState(t *testing.T) {
 		{"disabled", "REPOSITORY_DISABLED", func(r *control.Repository) { r.Enabled = false }},
 		{"deleted", "REPOSITORY_DISABLED", func(r *control.Repository) { r.Deleted = true }},
 		{"ambiguous default", "DEFAULT_BRANCH_UNDETERMINED", func(r *control.Repository) { r.Policy.Branches = []string{"main", "master"} }},
-		{"no default", "DEFAULT_BRANCH_UNDETERMINED", func(r *control.Repository) { r.Policy.Branches = []string{"feature"} }},
+		{"no default", "DEFAULT_BRANCH_UNDETERMINED", func(r *control.Repository) { r.Policy.Branches = []string{"feature", "develop"} }},
+		{"single branch not observed", "DEFAULT_BRANCH_NOT_OBSERVED", func(r *control.Repository) { r.Policy.Branches = []string{"feature"} }},
 		{"default not observed", "DEFAULT_BRANCH_NOT_OBSERVED", func(r *control.Repository) { r.Heads = nil }},
 		{"automatic default unknown", "DEFAULT_BRANCH_NOT_OBSERVED", func(r *control.Repository) { r.Policy.DefaultBranch = true }},
 		{"automatic default not observed", "BRANCH_NOT_OBSERVED", func(r *control.Repository) { r.Policy.DefaultBranch = true; r.DefaultBranch = "develop" }},
@@ -98,6 +99,12 @@ func TestEligibleDefaultAndRepositoryState(t *testing.T) {
 				t.Fatalf("expected %s, got %v", tc.code, err)
 			}
 		})
+	}
+	single := base
+	single.Policy.Branches = []string{"develop"}
+	single.Heads = map[string]string{"develop": sha}
+	if v, err := eligible(single, ""); err != nil || v.Commit != sha {
+		t.Fatalf("the only monitored branch should be the default: %+v %v", v, err)
 	}
 	base.Policy.DefaultBranch = true
 	base.DefaultBranch = "develop"

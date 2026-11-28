@@ -1,11 +1,16 @@
 // Shared application chrome; browser identity is loaded from the server session.
 (function () {
+  // Deployment profile (config/deployment.json): sites, links and names shown
+  // by this website, so a private deployment shows its own.
+  var DEP = window.DEPLOYMENT || {};
+  var DOCS = DEP.docs || {};
   var NAV = [
     { key: 'search', href: '/sourcegraph/', zh: '搜索', en: 'Search' },
     { key: 'connect', href: '/sourcegraph/connect', zh: '接入', en: 'Connect' },
     { key: 'repos', href: '/sourcegraph/repos', zh: '仓库', en: 'Repositories' },
     { key: 'ops', href: '/sourcegraph/operations', zh: '状态', en: 'Status' },
-  ];
+    DOCS.home ? { key: 'docs', href: DOCS.home, zh: '文档', en: 'Docs', external: true } : null,
+  ].filter(Boolean);
 
   var svg = function (d, cls, width) { return '<svg viewBox="0 0 24 24" class="' + (cls || 'h-4 w-4') + '" fill="none" stroke="currentColor" stroke-width="' + (width || 1.7) + '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>'; };
   // Where this site's own source lives; configured by deployment defaults so forks can point elsewhere.
@@ -35,7 +40,21 @@
     }
     return '<svg viewBox="0 0 24 24" class="h-5 w-5" fill="currentColor">' + dots + '<circle cx="21.6" cy="21.6" r="1.35" fill="oklch(var(--live))"/></svg>';
   })();
-  // The header mark matches the context4ai.org homepage and documentation site.
+  // The header brand: mark and site name.
+  // A public site (see publicsite.Site) names its own home and brand on <html>.
+  var SITE_HOME = document.documentElement.dataset.siteHome || '/';
+  // Site name: website settings, else the deployment's, else "Sourcegraph".
+  // The last name read is cached so the header does not flash the default.
+  var BRAND_DEFAULT = document.documentElement.dataset.brand || 'Sourcegraph';
+  var BRAND = (function () { try { return localStorage.getItem('sg-site-name') || BRAND_DEFAULT; } catch (_) { return BRAND_DEFAULT; } })();
+  function loadSiteName() {
+    fetch(MOUNT + '/site-settings', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (v) {
+      if (!v) return;
+      var name = (v.appearance && v.appearance.site_name) || BRAND_DEFAULT;
+      try { if (name === BRAND_DEFAULT) localStorage.removeItem('sg-site-name'); else localStorage.setItem('sg-site-name', name); } catch (_) {}
+      if (name !== BRAND) { BRAND = name; renderHeader(); }
+    }).catch(function () {});
+  }
   var BRAND_MARK = MARK.replace('class="h-5 w-5"', 'class="h-[22px] w-[22px]"');
 
   // Preferences use the keys and values of the homepage and documentation site on this origin.
@@ -60,6 +79,45 @@
     });
   }
 
+  // Fills deployment values into the page before languages are applied:
+  // data-dep-text and data-dep-href name a value (dotted path, or cli_install);
+  // an empty link removes its data-dep-optional container (or itself);
+  // data-dep-show removes the element when the value is empty or false. The
+  // site list and the connect lede are rendered from the sites and links.
+  function depValue(path) {
+    if (path === 'source_repository_name') { try { return new URL(DEP.source_repository).pathname.replace(/^\/|\/$/g, ''); } catch (_) { return ''; } }
+    if (path === 'cli_install') { var c = DEP.cli || {}; return c.package ? 'npm i -g ' + c.package + (c.registry ? ' --registry ' + c.registry : '') : ''; }
+    return path.split('.').reduce(function (v, k) { return v && v[k] !== undefined ? v[k] : ''; }, DEP);
+  }
+  function both(el, zh, en) { el.innerHTML = zh; if (zh !== en) el.dataset.en = en; }
+  function fillDeployment() {
+    document.querySelectorAll('[data-dep-text]').forEach(function (el) { var v = depValue(el.dataset.depText); if (v) el.textContent = v; });
+    document.querySelectorAll('[data-dep-href]').forEach(function (el) {
+      var v = depValue(el.dataset.depHref);
+      if (v) el.setAttribute('href', v); else (el.closest('[data-dep-optional]') || el).remove();
+    });
+    document.querySelectorAll('[data-dep-show]').forEach(function (el) { if (!depValue(el.dataset.depShow)) el.remove(); });
+    var intro = document.getElementById('sites-intro'), si = DEP.sites_intro;
+    if (intro && si) both(intro, esc(si.zh || ''), esc(si.en || si.zh || ''));
+    var about = document.getElementById('connect-about'), ab = DEP.about;
+    if (about) { if (ab && (ab.zh || ab.en)) both(about, esc(ab.zh || ab.en), esc(ab.en || ab.zh)); else about.remove(); }
+    var list = document.getElementById('site-list');
+    if (list) list.innerHTML = (DEP.sites || []).map(function (s) {
+      var u = new URL(s.url), sum = s.summary || {};
+      return '<div class="flex items-baseline gap-4"><span class="w-16 shrink-0 font-mono text-[12px] text-muted">' + esc(s.label) + '</span><div class="min-w-0"><p class="break-all font-mono text-[14px]">' + esc(u.host + u.pathname.replace(/\/$/, '')) + '</p>' +
+        (sum.zh || sum.en ? '<p class="mt-0.5 text-[13px] text-muted"' + (sum.en && sum.en !== sum.zh ? ' data-en="' + esc(esc(sum.en)) + '"' : '') + '>' + esc(sum.zh || sum.en) + '</p>' : '') + '</div></div>';
+    }).join('');
+    var lede = document.getElementById('connect-lede');
+    if (lede) {
+      var a = function (href, label) { return '<a href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" class="underline underline-offset-2 hover:text-ink">' + label + '</a>'; };
+      var links = [[SKILLS_URL(), 'Skills', 'Skills'], [DOCS.http_mcp, 'HTTP、MCP', 'HTTP, MCP'], [DOCS.cli, 'CLI', 'CLI']].filter(function (l) { return l[0]; });
+      var zh = links.map(function (l) { return a(l[0], l[1]); }).join('、'), en = links.map(function (l) { return a(l[0], l[2]); });
+      en = en.length > 1 ? en.slice(0, -1).join(', ') + ' and ' + en[en.length - 1] : en.join('');
+      both(lede, '按使用场景选择对应的接入配置' + (zh ? '，可选 ' + zh : ''), 'Choose the setup for your scenario' + (en ? '; options include ' + en : ''));
+    }
+  }
+  function SKILLS_URL() { return (DEP.skill || {}).market_url || ''; }
+
   function toggleTheme() {
     var next = isDark() ? 'light' : 'dark';
     try { localStorage.setItem('context-theme', next); } catch (_) {}
@@ -80,6 +138,102 @@
     return '<img src="' + esc(u.picture) + '" alt="" class="h-7 w-7 rounded-full object-cover" onerror="this.outerHTML=this.dataset.fallback" data-fallback="' + esc(letter) + '">';
   }
 
+  // The sites of this deployment (config/deployment.json "sites"): each has an
+  // address (host and base path), a label and a note saying which service
+  // answers and from which network. A switch keeps the page: the path after
+  // each site's base is the same.
+  var SITES = (DEP.sites || []).map(function (s) {
+    var u = new URL(s.url);
+    var aliases = (s.aliases || []).map(function (a) { var v = new URL(a); return { host: v.host, base: v.pathname.replace(/\/$/, '') }; });
+    return { id: s.id, label: s.label, host: u.host, base: u.pathname.replace(/\/$/, ''), note: s.note || '', notice: s.notice, production: s.production_entry, aliases: aliases, suffix: s.domain_suffix || '' };
+  });
+  // The server rewrites this quoted route prefix to the site's own base
+  // ('' at the root), so it names where this page is mounted.
+  var MOUNT = '/sourcegraph';
+  function siteURL(s) { return 'https://' + s.host + s.base + sitePath(); }
+  // The current site: the one whose address (or alias) matches this page's
+  // host and path, the longest base first; else the first whose domain_suffix
+  // matches the host; otherwise the default site.
+  function currentSite() {
+    if (document.documentElement.dataset.site) return document.documentElement.dataset.site;
+    var best = null, bestLen = -1;
+    SITES.forEach(function (s) {
+      [{ host: s.host, base: s.base }].concat(s.aliases).forEach(function (a) {
+        var p = location.pathname;
+        if (a.host === location.host && (a.base === '' || p === a.base || p.indexOf(a.base + '/') === 0) && a.base.length > bestLen) { best = s.id; bestLen = a.base.length; }
+      });
+    });
+    if (best) return best;
+    var bySuffix = SITES.find(function (s) { return s.suffix && (location.hostname === s.suffix || location.hostname.slice(-(s.suffix.length + 1)) === '.' + s.suffix); });
+    return bySuffix ? bySuffix.id : DEP.default_site || (SITES[0] && SITES[0].id) || '';
+  }
+  function siteOf(id) { return SITES.find(function (s) { return s.id === id; }) || SITES[0]; }
+  // The production entry offered on the current site (another site's address
+  // for networks that cannot reach this one), or null.
+  function productionEntry() {
+    var cur = siteOf(currentSite()), e = cur && cur.production, to = e && siteOf(e.site);
+    if (!to || to.id !== e.site) return null;
+    var url = 'https://' + to.host + to.base;
+    var hint = e.hint || {};
+    return { url: url, label: e.label || to.label, hint: function () { return t((hint.zh || '').split('{url}').join(url), (hint.en || '').split('{url}').join(url)); } };
+  }
+  function sitePath() {
+    var p = location.pathname;
+    if (MOUNT && (p === MOUNT || p.indexOf(MOUNT + '/') === 0)) p = p.slice(MOUNT.length);
+    return (p || '/') + location.search + location.hash;
+  }
+  function siteSwitch() {
+    if (SITES.length < 2) return '';
+    var cur = currentSite();
+    var links = SITES.map(function (s) {
+      var on = s.id === cur;
+      return '<a href="' + esc(siteURL(s)) + '" class="block rounded-control px-2 py-1.5 hover:bg-sand"' + (on ? ' aria-current="page"' : '') + '>' +
+        '<span class="flex items-center justify-between gap-3"><span class="font-medium">' + esc(s.label) + '</span>' + (on ? '<span class="text-[12px] text-muted">' + t('当前', 'current') + '</span>' : '') + '</span>' +
+        '<span class="mt-0.5 block text-[11.5px] text-muted">' + esc(s.note) + '</span></a>';
+    }).join('');
+    return '<div class="group relative">' +
+      '<button id="site-switch" type="button" aria-haspopup="true" class="h-8 min-w-8 rounded-control px-2.5 text-[13px] text-muted hover:bg-sand hover:text-ink group-hover:bg-sand group-hover:text-ink" title="' + t('切换站点', 'Switch site') + '">' + esc(siteOf(cur).label) + '</button>' +
+      '<div class="invisible absolute right-0 top-full z-40 pt-1 opacity-0 transition-opacity group-focus-within:visible group-focus-within:opacity-100 group-hover:visible group-hover:opacity-100">' +
+        '<div class="lift w-[230px] rounded-surface bg-card px-1.5 py-1.5 text-[13px]">' + links +
+        '</div></div></div>';
+  }
+  // A site may recommend another (config/deployment.json "site_notice"): on
+  // that site the notice explains the entries, by itself at most once a day
+  // (local date), and from the "!" button next to the theme button at any time.
+  var NOTICE = DEP.site_notice || null;
+  function noticeHere() { return !!(NOTICE && NOTICE.site === currentSite() && siteOf(NOTICE.recommend) && siteOf(NOTICE.recommend).id === NOTICE.recommend); }
+  function sgNotice(force) {
+    if (!noticeHere() || document.getElementById('sg-notice')) return;
+    var key = 'context-sg-notice-day', today = new Date().toDateString(), last = '';
+    try { last = localStorage.getItem(key) || ''; } catch (_) {}
+    if (!force && last === today) return;
+    try { localStorage.setItem(key, today); } catch (_) {}
+    var tx = function (v) { return v ? t(v.zh || '', v.en || '') : ''; };
+    var entry = function (s) {
+      return '<li class="rounded-control bg-ink/[0.03] px-3 py-2.5"><div class="flex flex-wrap items-baseline justify-between gap-x-3"><span class="font-medium">' + esc(s.label) + ' <span class="font-mono text-[12.5px] font-normal text-muted">' + esc(s.host + s.base) + '</span></span><span class="text-[11.5px] text-muted">' + esc(s.note) + '</span></div><p class="mt-1 text-[13px] text-muted">' + esc(tx(s.notice)) + '</p></li>';
+    };
+    var link = '<a href="' + esc(SOURCE_REPO) + '" target="_blank" rel="noopener noreferrer" class="underline underline-offset-2">';
+    var source = SOURCE_REPO && NOTICE.source ? esc(tx(NOTICE.source)).replace('&lt;a&gt;', link).replace('&lt;/a&gt;', '</a>') : '';
+    var go = siteOf(NOTICE.recommend);
+    var d = document.createElement('dialog');
+    d.id = 'sg-notice';
+    d.className = 'lift w-[min(92vw,620px)] rounded-float bg-card p-6 text-ink backdrop:bg-ink/20 backdrop:backdrop-blur-sm';
+    d.innerHTML = '<h2 class="font-display text-[22px] font-medium">' + esc(tx(NOTICE.title)) + '</h2>' +
+      '<div class="mt-4 space-y-3 text-[14px] leading-relaxed">' +
+        (NOTICE.intro ? '<p>' + esc(tx(NOTICE.intro)) + '</p>' : '') +
+        '<ul class="space-y-2">' + SITES.map(entry).join('') + '</ul>' +
+        (NOTICE.outro ? '<p>' + esc(tx(NOTICE.outro)) + '</p>' : '') +
+        (source ? '<p class="text-muted">' + source + '</p>' : '') +
+      '</div>' +
+      '<div class="mt-6 flex justify-end gap-2"><button type="button" data-stay class="rounded-control px-3 py-2 text-[14px] hover:bg-sand">' + esc(tx(NOTICE.stay)) + '</button>' +
+        '<a href="' + esc(siteURL(go)) + '" class="rounded-control bg-ink px-3 py-2 text-[14px] text-paper hover:opacity-90">' + esc(tx(NOTICE.go)) + '</a></div>';
+    document.body.appendChild(d);
+    d.querySelector('[data-stay]').onclick = function () { d.close(); };
+    d.addEventListener('close', function () { d.remove(); });
+    d.onclick = function (e) { if (e.target === d) d.close(); };
+    d.showModal();
+  }
+
   function renderHeader() {
     var host = document.getElementById('site-header');
     if (!host) return;
@@ -87,7 +241,7 @@
     var u = user();
     var nav = NAV.map(function (n) {
       var on = n.key === active;
-      return '<a href="' + n.href + '" class="px-2.5 py-1 text-[13.5px] transition-colors ' + (on ? 'text-ink' : 'text-muted hover:text-ink') + '"' + (on ? ' aria-current="page"' : '') + '>' + t(n.zh, n.en) + '</a>';
+      return '<a href="' + n.href + '"' + (n.external ? ' target="_blank" rel="noopener noreferrer"' : '') + ' class="px-2.5 py-1 text-[13.5px] transition-colors ' + (on ? 'text-ink' : 'text-muted hover:text-ink') + '"' + (on ? ' aria-current="page"' : '') + '>' + t(n.zh, n.en) + (n.external ? '<span class="sr-only">' + t('（新窗口打开）', ' (opens in a new window)') + '</span><svg viewBox="0 0 12 12" class="ml-0.5 inline h-2.5 w-2.5 -translate-y-px align-baseline" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M4 2h6v6M10 2 3 9"/></svg>' : '') + '</a>';
     }).join('');
     var account = u
       ? '<details id="account" class="relative"><summary class="grid h-8 w-8 cursor-pointer list-none place-items-center rounded-full hover:bg-sand" title="' + esc(u.name) + '" aria-label="' + esc(u.name) + '">' +
@@ -103,8 +257,10 @@
 
     var minimal = document.body.dataset.header === 'minimal';
     var tools =
+          (noticeHere() ? '<button id="site-notice" type="button" class="grid h-8 w-8 place-items-center rounded-control text-muted hover:bg-sand hover:text-ink" aria-label="' + t('站点说明', 'About this site') + '" title="' + t('站点说明', 'About this site') + '"><span class="grid h-[18px] w-[18px] place-items-center rounded-full border border-current text-[12px] font-semibold leading-none">!</span></button>' : '') +
           '<button id="theme" class="grid h-8 w-8 place-items-center rounded-control text-muted hover:bg-sand hover:text-ink" aria-label="' + t('切换深浅色', 'Toggle theme') + '" title="' + t('切换深浅色', 'Toggle theme') + '">' + (isDark() ? ICON.sun : ICON.moon) + '</button>' +
-          (SOURCE_REPO && !minimal ? '<a id="source-repo" href="' + esc(SOURCE_REPO) + '" target="_blank" rel="noopener" class="hidden h-8 w-8 place-items-center rounded-control text-muted hover:bg-sand hover:text-ink sm:grid" aria-label="' + t('源代码仓库', 'Source repository') + '" title="' + t('源代码仓库', 'Source repository') + '">' + ICON.source + '</a>' : '') +
+          (SOURCE_REPO ? '<a id="source-repo" href="' + esc(SOURCE_REPO) + '" target="_blank" rel="noopener" class="hidden h-8 w-8 place-items-center rounded-control text-muted hover:bg-sand hover:text-ink sm:grid" aria-label="' + t('源代码仓库', 'Source repository') + '" title="' + t('源代码仓库', 'Source repository') + '">' + ICON.source + '</a>' : '') +
+          siteSwitch() +
           '<button id="lang" class="h-8 min-w-8 rounded-control px-2.5 text-[13px] text-muted hover:bg-sand hover:text-ink" title="' + t('Switch to English', '切换到中文') + '">' + (lang() === 'zh' ? 'EN' : '中文') + '</button>';
     // The portal page carries only the brand and the shared theme and language switches.
     if (minimal) host.innerHTML =
@@ -116,8 +272,8 @@
     else host.innerHTML =
       '<header class="sticky top-0 z-30 bg-paper">' +
       '<div class="mx-auto flex h-[60px] max-w-page items-center justify-between px-4 sm:px-8 md:grid md:grid-cols-[1fr_auto_1fr]">' +
-        '<a href="/" class="flex items-center gap-2.5 justify-self-start text-[15px] font-semibold tracking-[-0.01em]">' + BRAND_MARK +
-          '<span class="whitespace-nowrap">Context for AI</span></a>' +
+        '<a href="' + esc(SITE_HOME) + '" class="flex items-center gap-2.5 justify-self-start text-[15px] font-semibold tracking-[-0.01em]" aria-label="' + esc(BRAND) + '">' + BRAND_MARK +
+          '<span class="whitespace-nowrap">' + esc(BRAND) + '</span></a>' +
         '<nav class="hidden items-center md:flex">' + nav + '</nav>' +
         '<div class="flex items-center gap-1 justify-self-end">' +
           tools + '<span class="w-1"></span>' + account +
@@ -127,6 +283,8 @@
       '</header>';
 
     host.querySelector('#theme').onclick = toggleTheme;
+    var notice = host.querySelector('#site-notice');
+    if (notice) notice.onclick = function () { sgNotice(true); };
     host.querySelector('#lang').onclick = function () {
       toggleLang();
       renderHeader(); applyLang(); footer(); document.dispatchEvent(new Event('langchange'));
@@ -176,6 +334,7 @@
     disabled: ['text-muted/60', '已停用', 'Disabled'],
     succeeded: ['text-ok', '成功', 'Succeeded'],
     failed: ['text-danger', '失败', 'Failed'],
+    blocked: ['text-warn', '无法访问仓库', 'No repository access'],
     running: ['dot-live', '运行中', 'Running'],
     queued: ['text-muted/60', '排队中', 'Queued'],
     canceled: ['text-muted/60', '已取消', 'Canceled'],
@@ -200,8 +359,15 @@
         var c = (r.sync_checks || {})[group];
         if (c && !c.error && Date.parse(c.checked_at) > end) return c.checked_at;
       }
+      // Index and prepare both build an index: either one recovers the other.
+      var builds = { index: true, prepare: true };
+      if (builds[j.kind] && j.commit) {
+        var scope = group ? ((r.scopes || {})[group] || {}).versions : r.versions;
+        var built = (scope || []).filter(function (v) { return v.commit === j.commit && Repo.indexed(v) && validTime(v.observed_at); })[0];
+        if (built) return built.observed_at;
+      }
       var later = (r.jobs || []).filter(function (v) {
-        return v.state === 'succeeded' && (v.group || '') === group && v.kind === j.kind &&
+        return v.state === 'succeeded' && (v.group || '') === group && (v.kind === j.kind || (builds[j.kind] && builds[v.kind])) &&
           (j.kind === 'sync' || (j.commit && v.commit === j.commit)) && Date.parse(v.updated_at) > end;
       }).sort(function (a,b) { return Date.parse(b.updated_at)-Date.parse(a.updated_at); });
       return later.length ? later[0].updated_at : null;
@@ -223,7 +389,7 @@
       var published = (r.published_index_count || 0) > 0 || Repo.versions(r).length > 0;
       if (published) return last && last.state === 'failed' && !(h && Repo.versions(r).some(function (v) { return v.commit === h.commit; })) ? 'stale' : 'ready';
       if (running) return 'preparing';
-      return last && last.state === 'failed' ? 'failed' : 'pending';
+      return last && last.state === 'failed' ? (window.API && API.isAccess(last.error) ? 'blocked' : 'failed') : 'pending';
     },
   };
   // HH:MM today, otherwise MM-DD HH:MM.
@@ -257,20 +423,95 @@
     el.dataset.roll = text;
   }
 
+  var SKILL = DEP.skill || {};
   function footer() {
     var host = document.getElementById('site-footer');
     if (!host) return;
     host.innerHTML = '<footer class="mt-24 border-t rule"><div class="mx-auto flex max-w-page flex-wrap items-center gap-x-6 gap-y-2 px-4 py-8 text-[13px] text-muted sm:px-8">' +
-      '<a href="/" class="flex items-center gap-2 text-ink hover:opacity-80">' + MARK + 'Context4AI</a>' +
+      '<span class="flex items-center gap-2 text-ink">' + MARK + esc(DEP.brand || 'Sourcegraph') + '</span>' +
+      (SKILL.market_url ? '<a class="hover:text-ink" href="' + esc(SKILL.market_url) + '" target="_blank" rel="noopener noreferrer">Skills</a>' : '') +
       '<a class="hover:text-ink" href="/sourcegraph/connect#mcp">MCP</a><a class="hover:text-ink" href="/sourcegraph/connect#bash">CLI</a><a class="hover:text-ink" href="/sourcegraph/connect#http">HTTP</a>' +
-      '<span class="w-full sm:ml-auto sm:w-auto">Built by Context4AI</span>' +
+      '<span class="flex w-full items-center gap-x-6 sm:ml-auto sm:w-auto"><a class="hover:text-ink" href="/sourcegraph/connect#private-deployment">' + t('私有化部署', 'Private deployment') + '</a>' + (DEP.credit ? '<span>' + esc(DEP.credit) + '</span>' : '') + '</span>' +
       '</div></footer>';
   }
 
-  window.App = { ready: API.ready, canManage: canManage, t: t, lang: lang, toggleLang: toggleLang, user: user, esc: esc, applyLang: applyLang, requireLogin: requireLogin, toast: toast, copy: copy, status: status, short: short, roll: roll, Repo: Repo, clock: clock, validTime: validTime, ICON: ICON, MARK: MARK, isDark: isDark };
+  // Visibility and management of one repository row (catalog or availability).
+  function isPublic(r) { return !r || r.public_read !== false; }
+  function canManageRepo(r) { return canManage() || !!(r && r.can_manage); }
+  // A small gray tag beside a repository title when the caller cannot manage it.
+  function noPermissionTag(r) {
+    if (canManageRepo(r)) return '';
+    return '<span class="ml-2 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-ink/[0.06] px-1.5 py-0.5 align-middle font-sans text-[11.5px] font-normal text-muted" title="' + t('你可以查看，但不能修改设置或执行维护', 'You can view it but not change settings or run maintenance') + '">' + ICON.lock + t('无权限', 'No permission') + '</span>';
+  }
+  // Why a repository's automatic updates are paused (cards and the details page).
+  function updatesPausedText(p) {
+    var at = p.at ? ' · ' + clock(p.at) : '';
+    return t('已暂停更新', 'Updates paused') + at;
+  }
+  // Tag chips; tags are visible to everyone who can see the repository.
+  function tagChips(tags, cls) {
+    if (!tags || !tags.length) return '';
+    return '<div class="' + (cls || '') + ' flex flex-wrap gap-1.5">' + tags.map(function (tag) { return '<span class="rounded-full bg-ink/[0.06] px-2 py-0.5 text-[12px] text-muted" data-tag-chip="' + esc(tag) + '">' + esc(tag) + '</span>'; }).join('') + '</div>';
+  }
+  // Update state of a repository: paused or manual only.
+  function webhookLine(r, cls) {
+    if (r.updates_paused) return '<p class="' + cls + ' text-warn">' + esc(updatesPausedText(r.updates_paused)) + '</p>';
+    if (r.manual_updates) return '<p class="' + cls + ' text-muted">' + esc(t('不自动更新（仅手动）：定时检查不触发，需要时点「检查更新」', 'Not updated automatically (manual only): no scheduled checks; use Check for updates')) + '</p>';
+    return '';
+  }
+  // A small spinning indicator for buttons that are busy.
+  function spinner(cls) { return '<svg viewBox="0 0 16 16" class="' + (cls || 'mr-1.5 inline h-3.5 w-3.5') + ' animate-spin align-[-2px]" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity=".25" stroke-width="2"/><path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>'; }
+  // Puts a button into a busy state (disabled, spinner, step text); returns a restore function.
+  function busyButton(b, text) {
+    if (!b) return function () {};
+    if (!b.dataset.idleHtml) b.dataset.idleHtml = b.innerHTML;
+    b.disabled = true; b.setAttribute('aria-busy', 'true'); b.innerHTML = spinner() + esc(text);
+    return function () { b.disabled = false; b.removeAttribute('aria-busy'); if (b.dataset.idleHtml) { b.innerHTML = b.dataset.idleHtml; delete b.dataset.idleHtml; } };
+  }
+  // Repository badges and actions of a code host integration; none here.
+  function appInstallTag() { return ''; }
+  function bindAppInstallTags() {}
+  // Bubble tips for elements with data-tip: shown 0.5 s after the pointer
+  // rests on them (or at once on keyboard focus), hidden on leave, scroll,
+  // click or Escape. Faster and better placed than the native title.
+  (function () {
+    var bubble = null, timer = null, current = null;
+    function hide() { clearTimeout(timer); timer = null; current = null; if (bubble) bubble.hidden = true; }
+    function show(el) {
+      if (!document.body.contains(el)) return;
+      if (!bubble) {
+        bubble = document.createElement('div');
+        bubble.id = 'app-tip'; bubble.setAttribute('role', 'tooltip');
+        bubble.className = 'pointer-events-none fixed z-[60] max-w-[280px] rounded-control bg-ink px-2.5 py-1.5 text-[12.5px] leading-snug text-paper shadow-lg';
+        document.body.appendChild(bubble);
+      }
+      bubble.textContent = el.dataset.tip; bubble.hidden = false;
+      var r = el.getBoundingClientRect(), b = bubble.getBoundingClientRect();
+      var left = Math.min(Math.max(8, r.left + r.width / 2 - b.width / 2), window.innerWidth - b.width - 8);
+      var top = r.top - b.height - 8 < 8 ? r.bottom + 8 : r.top - b.height - 8;
+      bubble.style.left = left + 'px'; bubble.style.top = top + 'px';
+    }
+    function target(e) { return e.target && e.target.closest ? e.target.closest('[data-tip]') : null; }
+    document.addEventListener('mouseover', function (e) {
+      var el = target(e);
+      if (el === current) return;
+      hide();
+      if (!el) return;
+      current = el;
+      timer = setTimeout(function () { show(el); }, 500);
+    });
+    document.addEventListener('mouseout', function (e) { var el = target(e); if (el && el === current && !el.contains(e.relatedTarget)) hide(); });
+    document.addEventListener('focusin', function (e) { var el = target(e); if (el) { hide(); current = el; show(el); } });
+    document.addEventListener('focusout', hide);
+    document.addEventListener('click', hide, true);
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hide(); });
+    window.addEventListener('scroll', hide, true);
+  })();
+
+  window.App = { site: currentSite, productionEntry: productionEntry, siteURL: function (id) { return siteURL(SITES.find(function (s) { return s.id === id; })); }, ready: API.ready, canManage: canManage, isPublic: isPublic, canManageRepo: canManageRepo, noPermissionTag: noPermissionTag, refreshSiteName: loadSiteName, spinner: spinner, busyButton: busyButton, appInstallTag: appInstallTag, bindAppInstallTags: bindAppInstallTags, webhookLine: webhookLine, tagChips: tagChips, updatesPausedText: updatesPausedText, t: t, lang: lang, toggleLang: toggleLang, user: user, esc: esc, applyLang: applyLang, requireLogin: requireLogin, toast: toast, copy: copy, status: status, short: short, roll: roll, Repo: Repo, clock: clock, validTime: validTime, ICON: ICON, MARK: MARK, isDark: isDark };
 
   document.addEventListener('DOMContentLoaded', function () {
-    renderHeader(); footer(); applyLang();
+    fillDeployment(); renderHeader(); footer(); applyLang(); sgNotice(); loadSiteName();
     API.ready.then(function () { renderHeader(); document.dispatchEvent(new Event('app:auth')); });
     document.addEventListener('app:auth', renderHeader);
     document.addEventListener('click', function (e) {

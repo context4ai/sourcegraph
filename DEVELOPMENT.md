@@ -30,7 +30,7 @@ CI runs the same verification on pull requests and `main`; see `.github/workflow
 | Environment variable | Default / purpose |
 | --- | --- |
 | `SOURCEGRAPH_DATABASE` | `sqlite`; also `postgres` or `mongodb` |
-| `DATABASE_URL` | SQLite absolute file path (default `/data/sourcegraph.db`), PostgreSQL DSN, or standard MongoDB URI |
+| `DATABASE_URL` | SQLite absolute file path (default `/data/sourcegraph.db`), PostgreSQL DSN, or standard MongoDB URI (`mongodb://` or `mongodb+srv://`; the path names the database, default `c4a`) |
 | `SOURCEGRAPH_DATA_ROOT` | `/data`; persistent Git, indexes and manifests |
 | `SOURCEGRAPH_ORIGIN` | `http://localhost:8080`; public origin, without a path |
 | `SOURCEGRAPH_LISTEN` | `0.0.0.0:8080` |
@@ -43,6 +43,7 @@ CI runs the same verification on pull requests and `main`; see `.github/workflow
 | `SOURCEGRAPH_API_TOKEN` | First-start seed for the database-backed service bearer, at least 32 characters; generated if absent |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google web OAuth client, imported together into the database on first configuration |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub OAuth app, imported together into the database on first configuration |
+| `SOURCEGRAPH_GIT_READER_POOL` | Set `off` to read files with one Git command per read instead of long-lived `git cat-file` processes (the processes are also skipped when the installed Git lacks `cat-file --batch-command -Z` with `%(objectmode)`) |
 
 Repository read plugins are tuned with `SOURCEGRAPH_PLUGINS_*`; see [repository plugins](docs/ref/repository-plugins.md). The CLI reads `SOURCEGRAPH_URL` and `SOURCEGRAPH_API_TOKEN`; see [interfaces](docs/interfaces.md#cli).
 

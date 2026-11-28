@@ -57,7 +57,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == PublicPath:
 		if method("GET") {
-			_ = json.NewEncoder(w).Encode(map[string]any{"repository_defaults": s.Snapshot().RepositoryDefaults.Values})
+			snap := s.Snapshot()
+			_ = json.NewEncoder(w).Encode(map[string]any{"repository_defaults": snap.RepositoryDefaults.Values, "appearance": snap.Appearance.Values})
 		}
 	case r.URL.Path == AdminPath:
 		if method("GET") {

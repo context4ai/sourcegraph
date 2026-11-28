@@ -3,9 +3,10 @@ package service
 import (
 	"context"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/contract"
 	"testing"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/contract"
 )
 
 func TestCompletionRetryTransient(t *testing.T) {

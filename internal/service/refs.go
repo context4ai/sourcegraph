@@ -88,6 +88,9 @@ type ResolveResult struct {
 	Author    string     `json:"author,omitempty"`
 	Title     string     `json:"title,omitempty"`
 	Hint      string     `json:"hint,omitempty"`
+	// ReadyHead: for a branch whose newest head (Version) is not indexed, the
+	// branch's newest indexed head, which branch searches currently answer from.
+	ReadyHead string `json:"ready_head,omitempty"`
 }
 
 // refCatalog is immutable once published; readers never see it change.
@@ -198,10 +201,18 @@ func requestWait(ctx context.Context) time.Duration {
 
 func refsRoot(root string) string { return filepath.Join(root, "refcache", "tmp") }
 
+// refsDir holds ref catalog downloads; on a shared root it is local per instance.
+func (s *Service) refsDir() string {
+	if s.localScratch == "" {
+		return refsRoot(s.Root)
+	}
+	return filepath.Join(s.localScratch, "tmp")
+}
+
 // scratch creates a download directory that is always removed by the returned
 // cleanup; a process restart removes leftovers (see New).
 func (s *Service) refScratch(ctx context.Context) (string, func(), error) {
-	parent := refsRoot(s.Root)
+	parent := s.refsDir()
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return "", nil, err
 	}
@@ -773,6 +784,11 @@ func (s *Service) Resolve(ctx context.Context, name, revision string) (ResolveRe
 
 func (s *Service) observedResult(ctx context.Context, r control.Repository, revision string, v control.Version) ResolveResult {
 	out := ResolveResult{Version: v, Kind: "commit", Source: "observed"}
+	if v.Generation == 0 {
+		if fallbacks := readyFallbacks(r, v); len(fallbacks) > 0 {
+			out.ReadyHead = fallbacks[0].Commit
+		}
+	}
 	if revision == "" || !prepareSHA.MatchString(revision) {
 		out.Kind = "branch"
 		branch := strings.TrimPrefix(revision, "refs/heads/")
@@ -787,7 +803,7 @@ func (s *Service) observedResult(ctx context.Context, r control.Repository, revi
 		}
 	}
 	if groups := r.WorkGroups(); len(groups) > 0 {
-		if git, _, err := s.groupGit(r, groups[0]); err == nil {
+		if git, _, err := s.groupGit(ctx, r, groups[0]); err == nil {
 			if o, err := git.CommitObject(ctx, r.Name, v.Commit); err == nil && o.Type == "commit" {
 				out.CreatedAt, out.Author, out.Title = timePtr(o.Time), o.Author, o.Title
 			}

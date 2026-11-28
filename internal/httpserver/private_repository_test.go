@@ -114,29 +114,29 @@ func TestPrivateRepositoryVisibility(t *testing.T) {
 	availability := "/sourcegraph/v1/repo/availability?repo=context4ai%2Fprivate"
 	service := strings.Repeat("t", 32)
 
-	// Website: the creator and site administrators see it, other users and anonymous visitors do not.
+	// Website: every signed-in user sees a non-public repository; anonymous visitors do not.
 	for _, c := range []struct {
 		name, user string
 		want       bool
-	}{{"creator", alice, true}, {"manager", carol, true}, {"administrator", admin, true}, {"other user", bob, false}, {"anonymous", "", false}} {
+	}{{"creator", alice, true}, {"manager", carol, true}, {"administrator", admin, true}, {"other user", bob, true}, {"anonymous", "", false}} {
 		code, _ := s.call(c.user, "GET", availability, "")
 		listed := strings.Contains(catalog(c.user, ""), "context4ai/private")
 		if (code == 200) != c.want || listed != c.want {
 			t.Errorf("website %s: availability %d, listed %v, want %v", c.name, code, listed, c.want)
 		}
-		if !c.want && code != 404 {
-			t.Errorf("website %s: hidden repository must answer 404, got %d", c.name, code)
+		if !c.want && code != 401 {
+			t.Errorf("website %s: hidden repository must ask to sign in (401), got %d", c.name, code)
 		}
 		if !strings.Contains(catalog(c.user, ""), legacy) {
 			t.Errorf("website %s: legacy repository hidden", c.name)
 		}
 	}
 
-	// MCP and HTTP: a personal token reads as its owner, an administrator's included.
+	// MCP and HTTP: every valid personal token sees it; anonymous callers do not.
 	for _, c := range []struct {
 		name, token string
 		want        bool
-	}{{"anonymous", "", false}, {"creator token", s.personalToken(alice), true}, {"other user token", s.personalToken(bob), false}, {"administrator token", s.personalToken(admin), false}, {"service credential", service, true}} {
+	}{{"anonymous", "", false}, {"creator token", s.personalToken(alice), true}, {"other user token", s.personalToken(bob), true}, {"administrator token", s.personalToken(admin), true}, {"service credential", service, true}} {
 		listed, available := mcpSees(t, endpoint, c.token, "context4ai/private")
 		if listed != c.want || available != c.want {
 			t.Errorf("MCP %s: listed %v, available %v, want %v", c.name, listed, available, c.want)
@@ -183,7 +183,7 @@ func TestPrivateRepositoryVisibility(t *testing.T) {
 	}{
 		{"creator session", alice, "", true}, {"manager session", carol, "", true}, {"administrator session", admin, "", true},
 		{"creator token", "", s.personalToken(alice), true}, {"manager token", "", s.personalToken(carol), true}, {"service credential", "", service, true},
-		{"other user session", bob, "", false}, {"other user token", "", s.personalToken(bob), false}, {"administrator token", "", s.personalToken(admin), false}, {"anonymous", "", "", false},
+		{"other user session", bob, "", true}, {"other user token", "", s.personalToken(bob), true}, {"administrator token", "", s.personalToken(admin), true}, {"anonymous", "", "", false},
 	} {
 		for _, route := range routes {
 			private := send(c.cookie, c.bearer, route.method, route.path+"?repo=context4ai%2Fprivate", route.body)
@@ -191,7 +191,9 @@ func TestPrivateRepositoryVisibility(t *testing.T) {
 			if c.want && strings.HasSuffix(private, "REPOSITORY_NOT_FOUND") {
 				t.Errorf("%s %s: visible repository answered %s", c.name, route.path, private)
 			}
-			if !c.want && private != missing {
+			// Routes that refuse before the lookup answer both names alike.
+			sameRefusal := private == missing && !strings.HasSuffix(missing, "REPOSITORY_NOT_FOUND")
+			if !c.want && !sameRefusal && (!strings.HasSuffix(private, "REPOSITORY_SIGN_IN_REQUIRED") || !strings.HasSuffix(missing, "REPOSITORY_NOT_FOUND")) {
 				t.Errorf("%s %s: hidden repository answered %q, unregistered name %q", c.name, route.path, private, missing)
 			}
 		}

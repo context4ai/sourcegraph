@@ -111,7 +111,9 @@ func (s *Service) QueueSelection(ctx context.Context, name, kind, commit, group,
 	return map[string]any{"jobs": jobs, "status": "accepted"}, nil
 }
 func (s *Service) queueGroups(ctx context.Context, name, kind, commit, group, key string, all bool) ([]control.Job, error) {
-	if kind != "sync" && kind != "index" {
+	// content: make a full SHA readable (fetched, group contents downloaded)
+	// without building its index.
+	if kind != "sync" && kind != "index" && kind != "content" {
 		return nil, contract.Fail("INVALID_ACTION", "Unknown preparation action.", 400)
 	}
 	k, err := requestKey(identity.Actor(ctx)+":"+kind, key)
@@ -135,7 +137,7 @@ func (s *Service) queueGroups(ctx context.Context, name, kind, commit, group, ke
 			if _, ok := r.GroupPaths(g); !ok {
 				return contract.Fail("UNKNOWN_PATH_GROUP", "Path group is not registered.", 404)
 			}
-			if kind == "index" && !prepareSHA.MatchString(commit) {
+			if (kind == "index" || kind == "content") && !prepareSHA.MatchString(commit) {
 				return contract.Fail("INVALID_REVISION", "Use a full lowercase SHA.", 400)
 			}
 			groupKey := k
@@ -148,7 +150,13 @@ func (s *Service) queueGroups(ctx context.Context, name, kind, commit, group, ke
 			if kind == "index" {
 				queuedKind = "prepare"
 			}
-			j, e := r.QueueRequested(queuedKind, commit, g, groupKey, body, identity.Actor(ctx), queuedAt)
+			var j control.Job
+			var e error
+			if kind == "content" {
+				j, e = r.QueueContentRequested(commit, g, groupKey, body, identity.Actor(ctx), queuedAt)
+			} else {
+				j, e = r.QueueRequested(queuedKind, commit, g, groupKey, body, identity.Actor(ctx), queuedAt)
+			}
 			if e != nil {
 				return e
 			}

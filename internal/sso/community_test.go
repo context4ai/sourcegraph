@@ -3,14 +3,15 @@ package sso
 import (
 	"context"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/sitesettings"
-	"github.com/context4ai/sourcegraph/internal/sqlstore"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/sitesettings"
+	"github.com/context4ai/sourcegraph/internal/sqlstore"
 )
 
 func TestSQLAdmissionAndRestart(t *testing.T) {

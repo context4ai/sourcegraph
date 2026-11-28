@@ -5,13 +5,14 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"github.com/context4ai/sourcegraph/internal/sitesettings"
-	"golang.org/x/oauth2"
 	"html/template"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/context4ai/sourcegraph/internal/sitesettings"
+	"golang.org/x/oauth2"
 )
 
 var ErrRegistrationClosed = errors.New("registration closed")
@@ -19,6 +20,10 @@ var ErrRegistrationClosed = errors.New("registration closed")
 func (h *Handler) allowRegistration() bool {
 	return h.Settings != nil && h.Settings.Snapshot().Access.Values.AllowRegistration
 }
+
+// admitted: while registration is closed only administrators may use
+// sessions and personal tokens.
+func (h *Handler) admitted(u User) bool { return u.Role == roleAdmin || h.allowRegistration() }
 func (h *Handler) admitUser(ctx context.Context, u User) (User, bool, error) {
 	if s, ok := h.store.(interface {
 		AdmitUser(context.Context, User, bool) (User, bool, error)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/context4ai/sourcegraph/internal/asynclog"
 	"github.com/context4ai/sourcegraph/internal/codesources"
@@ -40,6 +41,16 @@ func Start(parent context.Context, backend Backend, settings Settings, logger *s
 	if source, ok := settings.(interface{ CodeSourceOverride() codesources.Override }); ok {
 		codesources.UseSettings(source.CodeSourceOverride)
 	}
+	if source, ok := settings.(interface{ GitHubProxyEnv() []string }); ok {
+		if target, ok := backend.(interface{ UseGitHubProxy(func() []string) }); ok {
+			target.UseGitHubProxy(source.GitHubProxyEnv)
+		}
+	}
+	if source, ok := settings.(interface{ StorageCapacity() (uint64, bool) }); ok {
+		if target, ok := backend.(interface{ UseStorageCapacity(func() (uint64, bool)) }); ok {
+			target.UseStorageCapacity(source.StorageCapacity)
+		}
+	}
 	if source, ok := settings.(interface{ GitTimeoutMinutes() int }); ok {
 		if target, ok := backend.(interface{ UseGitTimeoutDefault(func() int) }); ok {
 			target.UseGitTimeoutDefault(source.GitTimeoutMinutes)
@@ -59,3 +70,15 @@ func Start(parent context.Context, backend Backend, settings Settings, logger *s
 	return r
 }
 func (r *Runtime) Stop() { r.cancel(); <-r.done }
+
+// StopBy stops background work, waiting at most until deadline; work still
+// running then keeps its leases until they expire and is taken over.
+func (r *Runtime) StopBy(deadline time.Time) bool {
+	r.cancel()
+	select {
+	case <-r.done:
+		return true
+	case <-time.After(time.Until(deadline)):
+		return false
+	}
+}

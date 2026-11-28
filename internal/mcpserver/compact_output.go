@@ -80,6 +80,9 @@ func compactJob(j control.Job) map[string]any {
 func compactAvailability(r control.Repository, jobID string) map[string]any {
 	out := map[string]any{"repo": r.Name, "state": repositoryState(r.Enabled, r.Deleted, r.StorageMissing), "index_mode": r.IndexMode, "heads": r.Heads, "versions": compactVersions(r.Versions)}
 	putString(out, "default_branch", r.DefaultBranch)
+	if len(r.ReadyHeads) > 0 {
+		out["ready_heads"] = r.ReadyHeads
+	}
 	if len(r.Policy.Branches) > 0 {
 		out["monitored_branches"] = r.Policy.Branches
 	}
@@ -157,6 +160,9 @@ func compactList(tree gitstore.Tree) map[string]any {
 		entries = append(entries, item)
 	}
 	out := map[string]any{"commit": tree.Commit, "entries": entries, "has_more": tree.HasMoreResults}
+	if tree.ServedHead != nil {
+		out["served_head"] = tree.ServedHead.View()
+	}
 	putString(out, "next_cursor", tree.NextCursor)
 	putString(out, "via", tree.Via)
 	return out
@@ -165,6 +171,10 @@ func compactDiff(d gitstore.Diff) map[string]any {
 	changes := make([]any, 0, len(d.Changes))
 	for _, c := range d.Changes {
 		item := map[string]any{"path": c.Path, "change": c.ChangeKind}
+		if c.OldMode != "" || c.NewMode != "" {
+			// Metadata-only diff: object IDs and modes instead of patches.
+			item["old_oid"], item["new_oid"], item["old_mode"], item["new_mode"] = c.OldOID, c.NewOID, c.OldMode, c.NewMode
+		}
 		putString(item, "patch", c.Patch)
 		if c.Binary {
 			item["binary"] = true
@@ -195,6 +205,7 @@ func compactOutput(name string, v any, in any) any {
 			putString(out, "author", result.Author)
 			putString(out, "title", result.Title)
 			putString(out, "hint", result.Hint)
+			putString(out, "ready_head", result.ReadyHead)
 			if result.CreatedAt != nil {
 				putTime(out, "created_at", *result.CreatedAt)
 			}

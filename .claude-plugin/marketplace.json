@@ -1,0 +1,13 @@
+{
+  "name": "context4ai-sourcegraph",
+  "owner": {
+    "name": "context4ai"
+  },
+  "plugins": [
+    {
+      "name": "sourcegraph",
+      "source": "./",
+      "description": "Search and read code in a Sourcegraph service at pinned commits, and register or maintain its repositories, through MCP or the sourcegraph CLI."
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>仓库 · Context Source Graph</title>
+  <title>仓库 · {{brand}}</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="assets/base.css?v=20260927-5">
   <script src="assets/app.js?v=20260927-5"></script>
@@ -27,10 +27,19 @@
   <section class="border-t rule pt-8">
     <div class="flex flex-wrap items-center gap-3">
       <input id="filter" class="w-64 rounded-control bg-ink/[0.04] px-3 py-1.5 font-mono text-[13px] outline-none placeholder:text-muted/70 focus:bg-ink/[0.06]" placeholder="按名称筛选" data-en-ph="Filter by name">
-      <span id="manager-filter-wrap" class="hidden"><select id="manager-filter" class="w-48 rounded-control bg-ink/[0.04] px-3 py-1.5 text-[13px] outline-none" aria-label="按管理员筛选"></select></span>
+      <span id="manager-filter-wrap" class="relative hidden"><input id="manager-filter" role="combobox" aria-expanded="false" aria-controls="manager-options" aria-autocomplete="list" autocomplete="off" class="w-48 rounded-control bg-ink/[0.04] px-3 py-1.5 text-[13px] outline-none placeholder:text-muted/70 focus:bg-ink/[0.06]" placeholder="按管理员筛选" data-en-ph="Filter by manager"><ul id="manager-options" role="listbox" class="lift absolute left-0 z-20 mt-1 hidden max-h-96 w-64 overflow-auto rounded-control bg-card p-1 text-[13px]"></ul></span>
+      <details id="scope-filter" class="relative hidden">
+        <summary id="scope-label" class="flex w-44 cursor-pointer list-none items-center justify-between gap-2 rounded-control bg-ink/[0.04] px-3 py-1.5 text-[13px] hover:bg-ink/[0.06]" aria-label="范围"></summary>
+        <div id="scope-menu" class="lift absolute left-0 z-20 mt-1 w-56 rounded-control bg-card p-1 text-[13px]"></div>
+      </details>
+      <details id="tag-filter" class="relative hidden">
+        <summary id="tag-label" class="flex w-40 cursor-pointer list-none items-center justify-between gap-2 rounded-control bg-ink/[0.04] px-3 py-1.5 text-[13px] hover:bg-ink/[0.06]" aria-label="标签"></summary>
+        <div id="tag-menu" class="lift absolute left-0 z-20 mt-1 max-h-80 w-56 overflow-auto rounded-control bg-card p-1 text-[13px]"></div>
+      </details>
       <select id="sort" class="w-48 rounded-control bg-ink/[0.04] px-3 py-1.5 text-[13px] outline-none" aria-label="排序"></select>
       <label id="show-deleted-wrap" class="hidden items-center gap-2 text-[13px] text-muted"><input id="show-deleted" type="checkbox" class="accent-current"><span data-en="Show deleted">显示已删除</span></label>
       <span id="updated" class="type-fig ml-auto"></span>
+      <span id="pager" class="flex items-center gap-1 text-[12.5px] text-muted"></span>
     </div>
     <p id="load-error" role="alert" class="mt-4 text-[14px] text-danger empty:hidden"></p>
     <div id="cards" class="mt-6 grid grid-cols-1 gap-3 md:grid-cols-2"></div>
@@ -49,6 +58,7 @@
       <button class="ml-auto rounded-[6px] px-2 py-1 text-muted hover:bg-sand hover:text-ink" data-close aria-label="close">✕</button>
     </div>
     <form id="form" class="flex-1 space-y-7 overflow-y-auto px-6 py-5 text-[14px]">
+      <p id="site-recommend" class="hidden rounded-control bg-ink/[0.04] px-3 py-2.5 text-[13px] leading-relaxed text-warn"></p>
       <div>
         <label for="f-name" class="text-muted" data-en="Repository name (group/name)">仓库名称（group/name）</label>
         <div class="mt-1.5 flex items-center gap-2">
@@ -68,26 +78,35 @@
         <input id="f-branches">
       </div>
       <div>
-        <label for="f-sync-interval" class="text-muted" data-en="Sync interval">同步间隔</label>
+        <label for="f-tags" class="text-muted" data-en="Tags (optional; Enter to add)">标签（可选，回车添加）</label>
+        <input id="f-tags">
+      </div>
+      <div id="f-sync-interval-field">
+        <label id="f-sync-interval-label" for="f-sync-interval" class="text-muted"></label>
         <select id="f-sync-interval" class="mt-1.5 block w-full rounded-control bg-ink/[0.04] px-3 py-2 text-[13.5px] outline-none ring-1 ring-transparent focus:ring-ink/20"></select>
       </div>
       <div><label for="f-git-timeout" class="text-muted" data-en="Git sync timeout">Git 同步超时</label><select id="f-git-timeout" class="mt-1.5 block w-full rounded-control bg-ink/[0.04] px-3 py-2"></select><p class="mt-1 text-[13px] text-muted" data-en="Inherit the global setting by default; override up to 60 minutes.">默认继承全局，可单独设置，最多 60 分钟。</p></div>
       <div class="border-l-2 border-warn pl-3">
-        <label class="mt-2 flex items-center gap-2 text-muted"><input id="f-ack" type="checkbox" checked class="accent-current"> <span data-en="Public repository: anyone can search and view it. When cleared, only its creator, repository managers and site administrators can see it">公开仓库：所有人可搜索和查看；取消后仅创建者、仓库管理员和站点管理员可见</span></label>
+        <label for="f-visibility" class="mt-2 block text-muted" data-en="Visibility">可见性</label>
+        <select id="f-visibility" class="mt-1.5 block w-full rounded-control bg-ink/[0.04] px-3 py-2 text-[13.5px]">
+          <option value="public" selected data-en="Public: anyone can view (default)">公开，任何用户可查（默认）</option>
+          <option value="private" data-en="Not public: viewable after signing in or with a valid token">非公开，登录或携带有效 Token 可查</option>
+        </select>
+        <p id="f-visibility-help" class="mt-1 text-[13px] text-muted"></p>
       </div>
       <p id="form-error" role="alert" class="text-[13px] text-danger empty:hidden"></p>
       <div id="access-help" role="alert" class="hidden border-l-2 border-warn pl-3 text-[13px]">
         <p id="access-help-text"></p>
         <div class="mt-3 flex flex-wrap gap-2">
-          <button type="button" id="access-settings" class="rounded-control bg-ink px-3 py-1.5 text-[13px] text-paper hover:opacity-90" data-en="Bind a token in settings">去设置绑定令牌</button>
+          <button type="button" id="access-settings" class="rounded-control bg-ink px-3 py-1.5 text-[13px] text-paper hover:opacity-90" data-en="Open code source access">去设置代码源访问</button>
           <button type="button" id="access-retry" class="rounded-control bg-ink/[0.05] px-3 py-1.5 text-[13px] hover:bg-ink/[0.08]" data-en="Check again">重新检查</button>
         </div>
       </div>
-      <p id="form-status" role="status" class="text-[13px] text-muted empty:hidden"></p>
+        <p id="form-status" role="status" class="text-[13px] text-muted empty:hidden"></p>
     </form>
     <div class="flex items-center justify-end gap-2 px-6 pb-6 pt-3">
       <button class="rounded-control px-3 py-1.5 text-[13.5px] text-muted hover:bg-sand hover:text-ink" data-close data-en="Cancel">取消</button>
-      <button id="submit" class="rounded-control bg-ink px-3 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90" data-en="Register and prepare">登记并准备</button>
+      <button id="submit" class="rounded-control bg-ink px-3 py-1.5 text-[13.5px] font-medium text-paper hover:opacity-90 disabled:cursor-wait disabled:bg-ink/35 disabled:hover:opacity-100" data-en="Register and prepare">登记并准备</button>
     </div>
   </aside>
 </div>
@@ -96,6 +115,7 @@
 
 <script src="assets/management.js"></script>
 <script src="assets/branch-input.js"></script>
+<script src="assets/tag-input.js"></script>
 <script src="assets/path-input.js"></script>
 <script src="assets/repos-page.js"></script>
 </body>
