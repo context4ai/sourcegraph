@@ -9,11 +9,20 @@ import (
 	"github.com/context4ai/sourcegraph/internal/service"
 )
 
+// rawContentType sets the media type of a raw response. It is repeated in
+// X-Sourcegraph-Content-Type, which a proxy that relabels Content-Type keeps,
+// and nosniff stops a browser from guessing another type.
+func rawContentType(h http.Header, mediaType string) {
+	h.Set("Content-Type", mediaType)
+	h.Set("X-Sourcegraph-Content-Type", mediaType)
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
 // writeRawFile sends one file's bytes as application/octet-stream with its
 // object ID, commit and kind (file or symlink) in headers.
 func writeRawFile(w http.ResponseWriter, f gitstore.RawFile) {
 	h := w.Header()
-	h.Set("Content-Type", "application/octet-stream")
+	rawContentType(h, "application/octet-stream")
 	h.Set("Content-Length", strconv.Itoa(len(f.Data)))
 	h.Set("X-Sourcegraph-Blob-OID", f.BlobOID)
 	h.Set("X-Sourcegraph-Commit", f.Commit)
@@ -42,7 +51,7 @@ type rawFrameHeader struct {
 }
 
 func writeRawFrames(w http.ResponseWriter, commit string, items []service.RawItem) {
-	w.Header().Set("Content-Type", RawFramesContentType)
+	rawContentType(w.Header(), RawFramesContentType)
 	w.Header().Set("X-Sourcegraph-Commit", commit)
 	w.WriteHeader(http.StatusOK)
 	line := func(v any) {

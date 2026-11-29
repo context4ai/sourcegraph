@@ -202,6 +202,93 @@ func (s *SQLStore) DeleteAPIKey(ctx context.Context, owner, id string) (bool, er
 	})
 	return ok, e
 }
+
+// UpdateAPIKeyScope changes the scope of the owner's key in both copies (by
+// ID and by hash); false when the key is missing or someone else's.
+func (s *SQLStore) UpdateAPIKeyScope(ctx context.Context, owner, id string, tags []string, excludePublic bool) (bool, error) {
+	ok := false
+	e := s.DB.Write(ctx, func(t *sqlstore.Tx) error {
+		ok = false
+		var k APIKey
+		e := t.Get("keys", id, &k)
+		if errors.Is(e, sqlstore.Missing) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if k.UserID != owner {
+			return nil
+		}
+		k.Tags, k.ExcludePublic = tags, excludePublic
+		if len(tags) == 0 {
+			k.Tags = nil
+		}
+		ok = true
+		if e = t.Put("key_hashes", k.Hash, k); e != nil {
+			return e
+		}
+		return t.Put("keys", k.ID, k)
+	})
+	return ok, e
+}
+
+// RenameScopeTag rewrites every key scope holding from (see APIKeyStore).
+// Keys are listed first, then each is rewritten in its own transaction.
+func (s *SQLStore) RenameScopeTag(ctx context.Context, from, to string, dropFrom bool) (int, error) {
+	holds := func(k APIKey) bool {
+		return slices.ContainsFunc(k.Tags, func(tag string) bool { return strings.EqualFold(tag, from) })
+	}
+	var ids []string
+	for after := ""; ; {
+		rows, e := s.DB.List(ctx, "keys", after, 256)
+		if e != nil {
+			return 0, e
+		}
+		if len(rows) == 0 {
+			break
+		}
+		for _, b := range rows {
+			var k APIKey
+			if e = sqlstore.Decode(b, &k); e != nil {
+				return 0, e
+			}
+			after = k.ID
+			if holds(k) {
+				ids = append(ids, k.ID)
+			}
+		}
+	}
+	changed := 0
+	for _, id := range ids {
+		e := s.DB.Write(ctx, func(t *sqlstore.Tx) error {
+			var k APIKey
+			if e := t.Get("keys", id, &k); e != nil || !holds(k) {
+				if errors.Is(e, sqlstore.Missing) {
+					return nil
+				}
+				return e
+			}
+			k.Tags = RenameScope(k.Tags, from, to, dropFrom)
+			if e := t.Put("key_hashes", k.Hash, k); e != nil {
+				return e
+			}
+			if e := t.Put("keys", k.ID, k); e != nil {
+				return e
+			}
+			changed++
+			return nil
+		})
+		if e != nil {
+			return changed, e
+		}
+	}
+	return changed, nil
+}
+
+// The SQL store keeps personal API keys like the Mongo store.
+var _ APIKeyStore = (*SQLStore)(nil)
+
 func (s *SQLStore) ResetIdentity(ctx context.Context) error {
 	return s.DB.Write(ctx, func(t *sqlstore.Tx) error {
 		for _, ns := range []string{"users", "sessions", "flows", "access", "keys", "key_hashes"} {

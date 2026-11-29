@@ -22,6 +22,7 @@ const (
 	AppearanceName         = "appearance"
 	GitHubProxyName        = "github_proxy"
 	StorageName            = "storage"
+	ReaderPrepareName      = "reader_prepare"
 	Collection             = "sourcegraph_site_settings"
 	// JSON consumers must be able to round-trip revisions exactly.
 	maxRevision int64 = 9007199254740991
@@ -87,6 +88,13 @@ type StorageSection struct {
 	Values Storage `json:"values"`
 }
 
+// ReaderPrepareSection: content preparation by ordinary readers (see
+// contract.ReaderPrepare). Absent records use contract.DefaultReaderPrepare.
+type ReaderPrepareSection struct {
+	Metadata
+	Values contract.ReaderPrepare `json:"values"`
+}
+
 type GitHubProxySection struct {
 	Metadata
 	Values GitHubProxy `json:"values"`
@@ -146,12 +154,13 @@ type CodeSourceSection struct {
 	Values CodeSource `json:"values"`
 }
 type Snapshot struct {
-	RepositoryDefaults RepositorySection  `json:"repository_defaults"`
-	Access             AccessSection      `json:"access"`
-	CodeSource         CodeSourceSection  `json:"code_source"`
-	Appearance         AppearanceSection  `json:"appearance"`
-	GitHubProxy        GitHubProxySection `json:"github_proxy"`
-	Storage            StorageSection     `json:"storage"`
+	RepositoryDefaults RepositorySection    `json:"repository_defaults"`
+	Access             AccessSection        `json:"access"`
+	CodeSource         CodeSourceSection    `json:"code_source"`
+	Appearance         AppearanceSection    `json:"appearance"`
+	GitHubProxy        GitHubProxySection   `json:"github_proxy"`
+	Storage            StorageSection       `json:"storage"`
+	ReaderPrepare      ReaderPrepareSection `json:"reader_prepare"`
 }
 
 // Record is one CAS-protected section. Values contain validated JSON scalars only.
@@ -172,7 +181,7 @@ type Store interface {
 }
 
 func validSection(section string) bool {
-	return section == RepositoryDefaultsName || section == AccessName || section == CodeSourceName || section == AppearanceName || section == GitHubProxyName || section == StorageName
+	return section == RepositoryDefaultsName || section == AccessName || section == CodeSourceName || section == AppearanceName || section == GitHubProxyName || section == StorageName || section == ReaderPrepareName
 }
 
 func decodeValues(section string, data []byte) (map[string]any, error) {
@@ -244,6 +253,21 @@ func decodeValues(section string, data []byte) (map[string]any, error) {
 			return nil, contract.Fail("INVALID_SETTINGS", "Provide capacity_gib as a whole number of GiB, at least 1.", 400)
 		}
 		return map[string]any{"capacity_gib": *input.CapacityGiB}, nil
+	case ReaderPrepareName:
+		var input struct {
+			Enabled           *bool `json:"enabled"`
+			UserPerHour       *int  `json:"user_per_hour"`
+			UserActive        *int  `json:"user_active"`
+			RepositoryPerHour *int  `json:"repository_per_hour"`
+			RepositoryActive  *int  `json:"repository_active"`
+			Snapshots         *int  `json:"snapshots"`
+			RetentionDays     *int  `json:"retention_days"`
+		}
+		in := func(v *int, low, high int) bool { return v != nil && *v >= low && *v <= high }
+		if contract.DecodeObject(data, &input) != nil || input.Enabled == nil || !in(input.UserPerHour, 1, 1000) || !in(input.UserActive, 1, 100) || !in(input.RepositoryPerHour, 1, 1000) || !in(input.RepositoryActive, 1, 100) || !in(input.Snapshots, 1, 500) || !in(input.RetentionDays, 1, 30) {
+			return nil, contract.Fail("INVALID_SETTINGS", "Provide enabled (boolean), user_per_hour and repository_per_hour 1..1000, user_active and repository_active 1..100, snapshots 1..500 and retention_days 1..30; all fields are required.", 400)
+		}
+		return map[string]any{"enabled": *input.Enabled, "user_per_hour": *input.UserPerHour, "user_active": *input.UserActive, "repository_per_hour": *input.RepositoryPerHour, "repository_active": *input.RepositoryActive, "snapshots": *input.Snapshots, "retention_days": *input.RetentionDays}, nil
 	default:
 		return nil, contract.Fail("SETTINGS_SECTION_NOT_FOUND", "Unknown settings section.", 404)
 	}
@@ -263,6 +287,8 @@ func assign(out *Snapshot, section string, meta Metadata, values map[string]any)
 		out.GitHubProxy = GitHubProxySection{Metadata: meta, Values: GitHubProxy{values["enabled"].(bool), values["env"].(string)}}
 	case StorageName:
 		out.Storage = StorageSection{Metadata: meta, Values: Storage{values["capacity_gib"].(int64)}}
+	case ReaderPrepareName:
+		out.ReaderPrepare = ReaderPrepareSection{Metadata: meta, Values: contract.ReaderPrepare{Enabled: values["enabled"].(bool), UserPerHour: values["user_per_hour"].(int), UserActive: values["user_active"].(int), RepositoryPerHour: values["repository_per_hour"].(int), RepositoryActive: values["repository_active"].(int), Snapshots: values["snapshots"].(int), RetentionDays: values["retention_days"].(int)}}
 	}
 }
 
@@ -291,6 +317,9 @@ func snapshot(records []Record) (Snapshot, error) {
 	}
 	if !seen[StorageName] {
 		out.Storage.Values = Storage{CapacityGiB: DefaultStorageCapacityGiB}
+	}
+	if !seen[ReaderPrepareName] {
+		out.ReaderPrepare.Values = contract.DefaultReaderPrepare
 	}
 	if !seen[RepositoryDefaultsName] || !seen[AccessName] || !seen[CodeSourceName] {
 		return out, errors.New("site settings sections are incomplete")

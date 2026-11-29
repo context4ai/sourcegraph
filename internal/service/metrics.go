@@ -48,6 +48,8 @@ type observation struct {
 	elapsed  time.Duration
 	failed   bool
 	warned   bool
+	// countOnly observations (ObserveCount) are counted in ByRevision only.
+	countOnly bool
 }
 
 type Metrics struct {
@@ -98,6 +100,16 @@ func (m *Metrics) ObserveSearch(repo, op, revision string, start time.Time, fail
 	}
 	select {
 	case m.queue <- observation{repo: strings.Clone(repo), op: op, revision: revision, finished: finished, elapsed: finished.Sub(start), failed: failed, warned: warned}:
+	default:
+		m.dropped.Add(1)
+	}
+}
+
+// ObserveCount counts an event that is not a query, such as a preparation
+// request, as ByRevision["<op>/<label>"]; query totals do not include it.
+func (m *Metrics) ObserveCount(op, label string) {
+	select {
+	case m.queue <- observation{op: op, revision: label, finished: time.Now(), countOnly: true}:
 	default:
 		m.dropped.Add(1)
 	}
@@ -176,13 +188,18 @@ func (m *Metrics) aggregate(event observation) {
 		}
 		return v
 	}
-	b.ByOperation[op] = add(b.ByOperation[op])
+	if !event.countOnly {
+		b.ByOperation[op] = add(b.ByOperation[op])
+	}
 	if event.revision != "" {
 		if b.ByRevision == nil {
 			b.ByRevision = map[string]Metric{}
 		}
 		key := op + "/" + event.revision
 		b.ByRevision[key] = add(b.ByRevision[key])
+	}
+	if event.countOnly {
+		return
 	}
 	if _, ok := b.ByRepo[repo]; ok || len(b.ByRepo) < 256 {
 		b.ByRepo[repo] = add(b.ByRepo[repo])

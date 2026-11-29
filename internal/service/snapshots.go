@@ -24,7 +24,10 @@ func appendUnique(values []string, value string) []string {
 	}
 	return append(values, value)
 }
-func retainedSnapshots(r control.Repository, versions []control.Version, heads map[string]string, now time.Time) []control.Version {
+
+// Reader-prepared versions are kept for readerDays after their last request
+// and are outside the policy's Count/Days window.
+func retainedSnapshots(r control.Repository, versions []control.Version, heads map[string]string, now time.Time, readerDays int) []control.Version {
 	mandatory := map[string]bool{}
 	for _, sha := range r.PinnedCommits {
 		mandatory[sha] = true
@@ -61,7 +64,9 @@ func retainedSnapshots(r control.Repository, versions []control.Version, heads m
 		}
 		seen[v.Commit] = true
 		retain := mandatory[v.Commit]
-		if !retain {
+		if !retain && v.IsReader() {
+			retain = now.Sub(readerStamp(v)) < time.Duration(readerDays)*24*time.Hour
+		} else if !retain {
 			if r.Policy.Count > 0 {
 				retain = ordinary < r.Policy.Count
 			} else {

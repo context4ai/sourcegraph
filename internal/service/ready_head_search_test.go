@@ -153,7 +153,7 @@ func TestReadyHeadsInRetentionNotEviction(t *testing.T) {
 	mid := strings.Repeat("c", 40)
 	versions := []control.Version{{Commit: r.Heads["main"], ObservedAt: now}, {Commit: mid, ObservedAt: now.Add(-time.Minute)}, {Commit: old, ObservedAt: now.Add(-time.Hour), Generation: 7}}
 	kept := func(at time.Time) bool {
-		for _, v := range retainedSnapshots(r, versions, r.Heads, at) {
+		for _, v := range retainedSnapshots(r, versions, r.Heads, at, 7) {
 			if v.Commit == old {
 				return true
 			}

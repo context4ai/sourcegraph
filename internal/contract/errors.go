@@ -16,6 +16,9 @@ type Error struct {
 	QueryFragment  string
 	// RetryAfterSeconds is sent as Retry-After when positive.
 	RetryAfterSeconds int
+	// Detail adds fields to the error response (Detail), such as the scope
+	// of a limit that was reached.
+	Detail map[string]string
 	// Warning marks a refusal caused only by what the caller named, such as a
 	// repository with no record: logged and counted as a warning, not as a
 	// service error. It is never sent to the caller.

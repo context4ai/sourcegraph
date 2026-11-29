@@ -40,6 +40,13 @@
   function retryKind(j){return j.kind!=='prepare'?j.kind:j.content_only?'content':j.commit?'index':'sync';}
   // A content-only prepare downloads contents without building an index.
   function jobName(j){return j.content_only?t('下载内容','Download contents'):kindName(j.kind);}
+  // Who asked: a person (managers see requested_by and requesters), or the service credential.
+  function requester(actor){if(!actor)return '';const parts=actor.split(':'),id=parts[0]==='sso'?parts[1]:parts[0]==='api-key'?parts[1]:'',p=id&&repo.requesters?.[id];const who=p?(p.name||p.email||id):id||t('服务凭证','service credential');return who+(parts[0]==='api-key'?t(' · Token',' · token'):'');}
+  function jobOrigin(j){return (j.origin==='reader'?t('普通读者','Reader'):t('手动','Manual'))+(j.requested_by?' · '+requester(j.requested_by):'');}
+  function readerAudit(){const rows=(repo.prepare_audit||[]).slice().reverse();if(!rows.length)return '';const result={accepted:t('已受理','accepted'),joined:t('已合并','joined'),ready:t('已就绪','ready'),limited:t('被限流','limited'),rejected:t('被拒绝','rejected')};
+    return '<details class="mb-8 rounded-doc bg-sand p-4"><summary class="cursor-pointer text-[14px]">'+t('准备请求审计（'+rows.length+' 条）','Preparation requests ('+rows.length+')')+'</summary><p class="mt-3 text-[13px] text-muted">'+t('仅仓库管理员和站点管理员可见；保留最近 256 条。','Visible to repository managers and site administrators; the latest 256 are kept.')+'</p><div class="mt-4 max-h-80 overflow-auto space-y-3">'+rows.map(a=>'<div class="text-[13px] break-all"><div>'+esc(M.time(a.at))+' · '+esc(a.mode==='content'?t('内容','content'):t('完整','full'))+' · '+esc(a.origin==='reader'?t('普通读者','reader'):t('管理员','manager'))+' · '+esc(requester(a.actor))+'</div><div class="font-mono">'+esc(result[a.result]||a.result)+(a.code?' · '+esc(a.code):'')+' · '+esc(a.group||'')+(a.group?' · ':'')+esc(a.commit?A.short(a.commit):'—')+'</div></div>').join('')+'</div></details>';}
+  function readerStorage(){const r=repo.reader_snapshots;if(!r||(!r.versions&&!r.enabled))return [];const e=r.last_eviction,why={quota:t('份额','share'),storage:t('存储','storage'),expired:t('到期','expired')};
+    return [[t('读者快照','Reader snapshots'),esc(String(r.versions))+sub(esc(t('每组份额 '+r.quota_per_group+' · 保留 '+r.retention_days+' 天','share '+r.quota_per_group+' per group · kept '+r.retention_days+' days')+(e?t(' · 最近淘汰 '+e.versions+' 个（'+(why[e.reason]||e.reason)+'）'+A.clock(e.at),' · last released '+e.versions+' ('+(why[e.reason]||e.reason)+') '+A.clock(e.at)):''))),'']];}
   function jobRecoveredAt(j){return R.recoveredAt(repo,j);}
   function jobText(j){
     if(!j)return '<span class="text-muted">'+t('暂无保留任务','No retained jobs')+'</span>';
@@ -122,7 +129,8 @@
       '<div class="mt-14">'+heading(t('当前版本','Current version'))+'<div class="mt-4">'+rows(headRows.concat([
         [t('可查询','Searchable'),v?mono(A.short(v.commit))+sub(t('提交于 '+A.clock(v.committer_time),'committed '+A.clock(v.committer_time))):'<span class="text-muted">'+t('准备完成后可查询','Available once prepared')+'</span>',v?'<a class="'+act+'" href="'+codeHref(v.commit)+'">'+t('阅读代码','Browse code')+'</a>':''],
         ...(repo.index_mode!=='monorepo'&&M.indexTiming(repo)?[[t('最近索引','Last indexing'),esc(M.indexTiming(repo))+sub(A.validTime(repo.last_indexed_at)?esc(M.time(repo.last_indexed_at)):'')]]:[]),
-        [t('最近任务','Last job'),'<span class="text-[13.5px]">'+jobText(jobs[0])+'</span>',jobs.length?'<button data-goto="jobs" class="'+act+'">'+t('查看','View')+'</button>':'']
+        [t('最近任务','Last job'),'<span class="text-[13.5px]">'+jobText(jobs[0])+'</span>',jobs.length?'<button data-goto="jobs" class="'+act+'">'+t('查看','View')+'</button>':''],
+        ...readerStorage()
       ]))+'</div></div>'+syncInfo()+info();
   }
 
@@ -201,7 +209,7 @@
     const checks=Object.entries(repo.sync_checks||{}).map(([group,c])=>'<p class="text-[13px] text-muted">'+(group?esc(group)+' · ':'')+t('最近检查 ','Last checked ')+esc(A.clock(c.checked_at))+' · '+(c.error?esc(API.jobError({error:c.error}))+API.credentialLink(c.error):c.no_changes?t('版本未变化，无需索引','No version changes; indexing skipped'):t('检查完成','Check completed'))+(c.unchanged_count>1?t(' · 连续 '+c.unchanged_count+' 次无变化',' · '+c.unchanged_count+' consecutive unchanged checks'):'')+'</p>').join('');
     const failures=(repo.job_failures||[]).filter(f=>Date.now()-Date.parse(f.time)<7*86400000);
     const history=failures.length?'<details class="mb-8 rounded-doc bg-sand p-4"><summary class="cursor-pointer text-[14px]">'+t('历史任务失败摘要（'+failures.length+' 条）','Historical task failures ('+failures.length+')')+'</summary><p class="mt-3 text-[13px] text-muted">'+t('保留最近 7 天，最多 128 条；独立于任务队列。历史失败不代表当前状态。','Last 7 days, up to 128 records; separate from the task queue. Historical failures do not describe current health.')+'</p><div class="mt-4 max-h-80 overflow-auto space-y-4">'+failures.map(f=>'<div class="text-[13px] break-all"><div>'+esc(M.time(f.time))+' · '+esc(f.kind)+' · '+esc(f.group||'')+'</div><div class="font-mono">'+esc(f.code)+' · '+esc(f.commit||'—')+'</div><div class="text-muted">'+esc(f.job_id)+t(' · 尝试 '+f.attempt+' 次',' · '+f.attempt+' attempts')+'</div></div>').join('')+'</div></details>':'';
-    const summary=(checks?'<div class="mb-8 space-y-2">'+checks+'</div>':'')+history;
+    const summary=(checks?'<div class="mb-8 space-y-2">'+checks+'</div>':'')+history+readerAudit();
     if(!js.length)return summary+ '<p class="text-[14px] text-muted">'+t('暂无保留的任务。终态任务会自动清理；失败摘要另保留最近 7 天最多 128 条。','No retained jobs. Terminal jobs are automatically cleaned up; failure summaries retain the last 7 days, up to 128 records.')+'</p>';
     const live=repo.enabled&&!repo.deleted;
     const rest=js.length-jobLimit;
@@ -217,7 +225,7 @@
       const phase=j.state==='queued'?t('已等待 ','waiting '):j.state==='running'?t('已运行 ','running '):t('用时 ','took ');
       const when=t('创建 '+A.clock(j.created_at),'created '+A.clock(j.created_at))+(took?' · '+phase+took:'')+(j.attempt>1?t(' · 第 '+j.attempt+' 次尝试',' · attempt '+j.attempt):'');
       const retry=(j.state==='failed'||j.state==='canceled'||j.state==='cancelled')&&live?' <button class="retry ml-2 inline-flex items-center gap-1 underline underline-offset-2 disabled:opacity-40" data-kind="'+esc(retryKind(j))+'" data-group="'+esc(j.group||'')+'" data-commit="'+esc(j.commit||'')+'" title="'+esc(prepareTitle())+'" '+(busy?'disabled':'')+'>'+prepareLabel(t('重新准备','Prepare again'))+'</button>':'';
-      return '<article'+(jobRecoveredAt(j)?' class="opacity-60"':'')+'><div class="flex flex-wrap items-baseline gap-3"><span class="font-mono text-[13px]">'+esc(j.kind==='sync'?t('检查更新','Check updates'):jobName(j))+'</span>'+A.status(j.state==='failed'&&API.isAccess(j.error)?'blocked':j.state)+(j.group?'<span class="font-mono text-[12.5px] text-muted">'+esc(j.group)+'</span>':'')+(j.commit?'<span class="font-mono text-[12.5px] text-muted">'+esc(A.short(j.commit))+'</span>':'')+'<span class="type-fig">'+esc(j.job_id)+'</span><span class="type-fig ml-auto">'+(canRepo()&&M.active(j)?'<button data-stop-job="'+esc(j.job_id)+'" class="mr-3 underline underline-offset-2 hover:text-ink disabled:opacity-40" '+(busy?'disabled':'')+'>'+t('停止','Stop')+'</button>':'')+when+'</span></div>'+
+      return '<article'+(jobRecoveredAt(j)?' class="opacity-60"':'')+'><div class="flex flex-wrap items-baseline gap-3"><span class="font-mono text-[13px]">'+esc(j.kind==='sync'?t('检查更新','Check updates'):jobName(j))+'</span>'+A.status(j.state==='failed'&&API.isAccess(j.error)?'blocked':j.state)+(j.group?'<span class="font-mono text-[12.5px] text-muted">'+esc(j.group)+'</span>':'')+(j.commit?'<span class="font-mono text-[12.5px] text-muted">'+esc(A.short(j.commit))+'</span>':'')+(j.kind!=='sync'&&j.source!=='automatic'?'<span class="text-[12.5px] text-muted">'+esc(jobOrigin(j))+'</span>':'')+'<span class="type-fig">'+esc(j.job_id)+'</span><span class="type-fig ml-auto">'+(canRepo()&&M.active(j)?'<button data-stop-job="'+esc(j.job_id)+'" class="mr-3 underline underline-offset-2 hover:text-ink disabled:opacity-40" '+(busy?'disabled':'')+'>'+t('停止','Stop')+'</button>':'')+when+'</span></div>'+
         '<div class="mt-4 flex gap-2">'+rail+'</div>'+(j.no_changes&&j.state==='succeeded'?'<p class="mt-3 text-[13px] text-muted">'+t('版本未变化，无需索引','No version changes; indexing skipped')+'</p>':'')+(j.kind!=='sync'&&M.indexTiming(j)?'<p class="mt-3 text-[13px] text-muted">'+esc(M.indexTiming(j))+'</p>':'')+
         (jobRecoveredAt(j)?'<p class="mt-3 text-[13px] text-muted">'+t('后续检查或任务已恢复 · ','Recovered by a later check or task · ')+esc(A.clock(jobRecoveredAt(j)))+t('；保留原失败记录','; original failure retained')+'</p>':'')+
         (j.error?'<p class="mt-4 break-words text-[14px]"><span class="'+API.tone(j.error)+'">'+esc(API.jobError(j))+'</span>'+API.credentialLink(j.error)+retry+'</p>':retry?'<p class="mt-4 text-[14px]">'+retry+'</p>':'')+'</article>';
@@ -256,6 +264,8 @@
   function capture(){if(!$('#pbranches')||!branchInput)return;draft={...branchInput.snapshot(),publicRead:$('#ppublic').checked,kind:$('#pkind').value,value:$('#pvalue').value,gitTimeout:$('#pgit-timeout').value,storageGiB:$('#pstorage').value,pins:$('#ppins').value,syncInterval:$('#psync-interval').value,tags:tagInput?tagInput.value():(draft?.tags||[]),skipGenerated:$('#pskip-generated').checked,indexSymlinks:$('#pindex-symlinks').checked,pathState:pathInput?pathInput.snapshot():draft?.pathState};}
   // An unset budget follows the service default; it is only sent once changed.
   function storageBytes(){const n=Number(draft.storageGiB)*1073741824;return !repo.max_storage_bytes&&n===M.DEFAULT_STORAGE_BYTES?undefined:n;}
+  // The settings a save replaces; synchronization checks change other fields.
+  function settingsOf(r){return JSON.stringify([r.policy,r.public_read,r.max_storage_bytes,r.pinned_commits,r.git_timeout_minutes,r.sync_interval_minutes,r.manual_updates,r.tags,r.index_generated,r.index_symlinks,r.enabled,r.deleted,r.index_mode,r.path_groups]);}
   function target(){const branches=branchInput.value(),groups=pathInput?.value();capture();return {policy:M.policy(branches,draft.kind,draft.value,branchInput.usesDefault()),public_read:draft.publicRead,max_storage_bytes:storageBytes(),pinned_commits:draft.pins.split(/\s+/).filter(Boolean),git_timeout_minutes:M.gitTimeout(draft.gitTimeout),sync_interval_minutes:draft.syncInterval==='manual'?(repo.sync_interval_minutes||M.DEFAULT_SYNC_INTERVAL_MINUTES):M.syncInterval(draft.syncInterval),manual_updates:draft.syncInterval==='manual',tags:draft.tags,index_generated:!draft.skipGenerated,index_symlinks:draft.indexSymlinks,enabled:repo.enabled,deleted:repo.deleted,...(groups?{path_groups:groups}:{})};}
   // The impact is assessed automatically shortly after each change; Save
   // assesses first when the latest change is not assessed yet.
@@ -308,7 +318,12 @@
     try{
       const v=await API.request('/api/admin/v1/repo/preview?repo='+enc,{method:'POST',body});
       if(seq!==assessSeq)return null; // a newer change is being assessed
-      if(v.revision!==repo.revision){await load(true);throw Object.assign(new Error(t('仓库刚被修改过，输入已保留，请重新保存','The repository just changed; your input is kept. Save again')),{code:'REVISION_CONFLICT',status:412});}
+      if(v.revision!==repo.revision){
+        // Synchronization checks also move the revision; only a change of the settings themselves is a conflict.
+        const fresh=await API.repo(name);if(seq!==assessSeq)return null;
+        if(settingsOf(fresh)!==settingsOf(repo)){await load(true);throw Object.assign(new Error(t('仓库刚被修改过，输入已保留，请重新保存','The repository just changed; your input is kept. Save again')),{code:'REVISION_CONFLICT',status:412});}
+        repo=fresh;
+      }
       preview={body,value:v};
       $('#impact').innerHTML=impact(v,body)+warningLines(v);$('#impact-state').textContent='';
       return preview;
@@ -316,8 +331,13 @@
   }
   async function savePolicy(e){e.preventDefault();if(busy||!M.manage(canRepo()))return;clearTimeout(assessTimer);busy=true;$('#save').disabled=true;policyError('');
     try{
-      const p=await assess(true);if(!p)return;
-      const saved=await API.request(endpoint,{method:'PATCH',headers:{'If-Match':'"'+p.value.revision+'"'},body:{...p.body,preview:p.value.preview}});
+      // Always save against a fresh preview: an earlier one may predate a synchronization check.
+      let saved;
+      for(let attempt=0;;attempt++){
+        preview=null;const p=await assess(true);if(!p)return;
+        try{saved=await API.request(endpoint,{method:'PATCH',headers:{'If-Match':'"'+p.value.revision+'"'},body:{...p.body,preview:p.value.preview}});break;}
+        catch(err){if(err.status!==412||attempt>0)throw err;}
+      }
       repo=saved;preview=null;draft=null;
       A.toast((saved.warnings||[]).length?t('设置已保存；同步间隔按 30 分钟设置','Settings saved; the sync interval is 30 minutes'):t('设置已保存','Settings saved'),(saved.warnings||[]).length?'bad':undefined);render();
     }catch(e){preview=null;if(e.status===412){try{await load(true);}catch(_){}}policyError(M.error(e)+(e.status===412?t('；输入已保留，请重新保存','; input kept, save again'):''));}

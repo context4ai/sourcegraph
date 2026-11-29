@@ -21,7 +21,7 @@ func TestSnapshotRetentionPreservesPinsHeadsAndActiveJobs(t *testing.T) {
 	versions := []control.Version{v("a", 100*time.Hour), v("b", 99*time.Hour), v("c", 98*time.Hour), v("d", time.Hour), v("e", 50*time.Hour)}
 	r := control.Repository{Policy: control.Policy{Days: 1}, PinnedCommits: []string{versions[0].Commit}, Jobs: []control.Job{{State: "queued", RequestedRevision: versions[2].Commit}}}
 	heads := map[string]string{"main": versions[1].Commit}
-	out := retainedSnapshots(r, versions, heads, now)
+	out := retainedSnapshots(r, versions, heads, now, 7)
 	if len(out) != 4 {
 		t.Fatalf("retained %v", out)
 	}
@@ -32,7 +32,7 @@ func TestSnapshotRetentionPreservesPinsHeadsAndActiveJobs(t *testing.T) {
 	}
 	r.PinnedCommits = nil
 	r.Jobs = nil
-	out = retainedSnapshots(r, versions, heads, now)
+	out = retainedSnapshots(r, versions, heads, now, 7)
 	if len(out) != 2 {
 		t.Fatal("released pin was not expired", out)
 	}
@@ -98,7 +98,7 @@ func TestSnapshotCountExcludesProtectedVersions(t *testing.T) {
 		vs = append(vs, control.Version{Commit: strings.Repeat(c, 40), ObservedAt: now})
 	}
 	r := control.Repository{Policy: control.Policy{Count: 1}, PinnedCommits: []string{vs[0].Commit}}
-	out := retainedSnapshots(r, vs, map[string]string{"main": vs[1].Commit}, now)
+	out := retainedSnapshots(r, vs, map[string]string{"main": vs[1].Commit}, now, 7)
 	if len(out) != 3 || out[2].Commit != vs[2].Commit {
 		t.Fatalf("count/protection: %+v", out)
 	}

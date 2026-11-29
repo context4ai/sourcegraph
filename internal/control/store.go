@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/identity"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -213,11 +214,43 @@ func (m *Mongo) ManagesAny(ctx context.Context, user string) (bool, error) {
 	return true, nil
 }
 
-// EnsureManagerIndexes backs ManagesAny.
+// ActiveReaderJobs counts, per repository name, the queued and running reader
+// tasks requested by user (any of their sessions or tokens).
+func (m *Mongo) ActiveReaderJobs(ctx context.Context, user string) (map[string]int, error) {
+	live := bson.M{"origin": OriginReader, "state": bson.M{"$in": bson.A{"queued", "running"}}}
+	cursor, err := m.collection.Find(ctx, bson.M{"jobs": bson.M{"$elemMatch": live}}, options.Find().SetProjection(bson.M{"name": 1, "jobs.origin": 1, "jobs.state": 1, "jobs.requested_by": 1}))
+	if err != nil {
+		return nil, contract.Fail("CONTROL_STATE_UNAVAILABLE", "Repository state is unavailable.", 503)
+	}
+	defer cursor.Close(ctx)
+	out := map[string]int{}
+	for cursor.Next(ctx) {
+		var row struct {
+			Name string `bson:"name"`
+			Jobs []Job  `bson:"jobs"`
+		}
+		if err := cursor.Decode(&row); err != nil {
+			return nil, contract.Fail("CONTROL_STATE_UNAVAILABLE", "Repository state is unavailable.", 503)
+		}
+		for _, j := range row.Jobs {
+			if j.Origin == OriginReader && (j.State == "queued" || j.State == "running") && identity.ActorUserID(j.RequestedBy) == user {
+				out[row.Name]++
+			}
+		}
+	}
+	if cursor.Err() != nil {
+		return nil, contract.Fail("CONTROL_STATE_UNAVAILABLE", "Repository state is unavailable.", 503)
+	}
+	return out, nil
+}
+
+// EnsureManagerIndexes backs ManagesAny and ActiveReaderJobs.
 func (m *Mongo) EnsureManagerIndexes(ctx context.Context) error {
 	_, err := m.collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "managers", Value: 1}}, Options: options.Index().SetName("managers")},
 		{Keys: bson.D{{Key: "created_by", Value: 1}}, Options: options.Index().SetName("created_by")},
+		// ActiveReaderJobs.
+		{Keys: bson.D{{Key: "jobs.origin", Value: 1}, {Key: "jobs.state", Value: 1}}, Options: options.Index().SetName("reader_jobs")},
 	})
 	return err
 }

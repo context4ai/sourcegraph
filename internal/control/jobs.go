@@ -42,7 +42,7 @@ func (r *Repository) ClaimSource(owner, source string, now time.Time) (Job, bool
 		j.Owner = ""
 		j.LeaseUntil = time.Time{}
 		j.Updated = now
-		if j.Attempt >= 3 {
+		if j.Attempt >= j.MaxAttempts() {
 			j.State = "failed"
 			j.Stage = "recovery"
 			j.Error = "RECOVERY_EXHAUSTED"
@@ -62,7 +62,16 @@ func (r *Repository) ClaimSource(owner, source string, now time.Time) (Job, bool
 			waiting[j.Group] = true
 		}
 	}
-	for i := range r.Jobs {
+	// Reader tasks run after the other manual work queued on the repository.
+	order := make([]int, 0, len(r.Jobs))
+	for _, readers := range []bool{false, true} {
+		for i := range r.Jobs {
+			if (r.Jobs[i].Origin == OriginReader) == readers {
+				order = append(order, i)
+			}
+		}
+	}
+	for _, i := range order {
 		j := &r.Jobs[i]
 		if source != "" && j.EffectiveSource() != source {
 			continue
@@ -73,7 +82,7 @@ func (r *Repository) ClaimSource(owner, source string, now time.Time) (Job, bool
 		if j.Kind == "index" && waiting[j.Group] && j.EffectiveSource() == SourceAutomatic {
 			continue
 		}
-		if j.Attempt >= 3 {
+		if j.Attempt >= j.MaxAttempts() {
 			j.State = "failed"
 			j.Stage = "recovery"
 			j.Error = "RECOVERY_EXHAUSTED"

@@ -66,9 +66,11 @@ func compactJob(j control.Job) map[string]any {
 	putString(out, "revision", j.RequestedRevision)
 	putString(out, "commit", j.Commit)
 	putString(out, "group", j.Group)
-	if j.State == "running" {
+	if j.State == "running" || j.Stage == "ready" {
+		// ready: a reader's commit was already readable; no task was queued.
 		putString(out, "stage", j.Stage)
 	}
+	putString(out, "origin", j.Origin)
 	putString(out, "error", j.Error)
 	putTime(out, "updated_at", j.Updated)
 	if j.LastIndexDurationSeconds > 0 {

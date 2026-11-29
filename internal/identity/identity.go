@@ -29,8 +29,11 @@ func IsAnonymous(ctx context.Context) bool {
 }
 
 // UserID is derived exclusively from an authenticated server-side actor.
-func UserID(ctx context.Context) string {
-	actor := Actor(ctx)
+func UserID(ctx context.Context) string { return ActorUserID(Actor(ctx)) }
+
+// ActorUserID is the user an actor string names ("sso:<user>" or
+// "api-key:<user>:<key>"), empty for the service credential and anonymous callers.
+func ActorUserID(actor string) string {
 	if strings.HasPrefix(actor, "sso:") {
 		return strings.TrimPrefix(actor, "sso:")
 	}

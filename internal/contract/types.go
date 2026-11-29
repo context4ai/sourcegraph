@@ -47,6 +47,9 @@ type Meta struct {
 type ErrorResponse struct {
 	Error string
 	Meta  Meta
+	// Detail qualifies some errors, such as Detail.scope ("user" or
+	// "repository") of a reader preparation limit.
+	Detail map[string]string `json:",omitempty"`
 }
 
 // BlobRequest reads one file's raw bytes (POST /v1/repo/blob).

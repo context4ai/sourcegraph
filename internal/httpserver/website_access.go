@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/context4ai/sourcegraph/internal/config"
 	"github.com/context4ai/sourcegraph/internal/contract"
+	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/identity"
 )
 
 // Public access is method/path specific. A future management route
@@ -162,6 +165,16 @@ func (l *websiteLimits) allow(actor, kind string, perClient, total int) bool {
 		l.buckets[key] = b
 	}
 	return true
+}
+
+// readerBurst bounds one actor's reader preparation requests in this
+// process (60 a minute) before any repository work, ready and joined
+// requests included; the reader limits proper are counted by the service.
+func (l *websiteLimits) readerBurst(ctx context.Context) error {
+	if l.allow(identity.Actor(ctx), "reader-prepare", 60, 600) {
+		return nil
+	}
+	return control.ReaderLimit("user", "Too many preparation requests in a minute.", time.Minute)
 }
 
 func (l *websiteLimits) authorizePrepare(r *http.Request, c config.Config) error {

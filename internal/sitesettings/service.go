@@ -42,6 +42,7 @@ func New(ctx context.Context, store Store, publicReadSeed bool) (*Service, error
 		{Name: AppearanceName, Revision: 1, Values: map[string]any{"site_name": ""}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
 		{Name: GitHubProxyName, Revision: 1, Values: map[string]any{"enabled": false, "env": DefaultGitHubProxyEnv}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
 		{Name: StorageName, Revision: 1, Values: map[string]any{"capacity_gib": int64(DefaultStorageCapacityGiB)}, UpdatedAt: now, UpdatedBy: "system:bootstrap"},
+		{Name: ReaderPrepareName, Revision: 1, Values: readerPrepareValues(contract.DefaultReaderPrepare), UpdatedAt: now, UpdatedBy: "system:bootstrap"},
 	}
 	for _, r := range records {
 		if err := store.Ensure(ctx, r); err != nil {
@@ -95,6 +96,18 @@ func (s *Service) StorageCapacity() (uint64, bool) {
 		gib = DefaultStorageCapacityGiB
 	}
 	return uint64(gib) << 30, section.Revision > 1
+}
+
+// ReaderPrepare is the current bound on content preparation by ordinary readers.
+func (s *Service) ReaderPrepare() contract.ReaderPrepare {
+	if s == nil {
+		return contract.ReaderPrepare{}
+	}
+	return s.Snapshot().ReaderPrepare.Values
+}
+
+func readerPrepareValues(v contract.ReaderPrepare) map[string]any {
+	return map[string]any{"enabled": v.Enabled, "user_per_hour": v.UserPerHour, "user_active": v.UserActive, "repository_per_hour": v.RepositoryPerHour, "repository_active": v.RepositoryActive, "snapshots": v.Snapshots, "retention_days": v.RetentionDays}
 }
 
 func (s *Service) PublicRead() bool { return s.Snapshot().Access.Values.PublicRead }
@@ -201,6 +214,8 @@ func (s *Service) Update(ctx context.Context, section string, revision int64, da
 		knownRevision = next.GitHubProxy.Revision
 	case StorageName:
 		knownRevision = next.Storage.Revision
+	case ReaderPrepareName:
+		knownRevision = next.ReaderPrepare.Revision
 	}
 	if revision < knownRevision {
 		return Record{}, contract.Fail("SETTINGS_REVISION_CONFLICT", "Settings changed; reload this section before saving.", 412)
