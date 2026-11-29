@@ -3,7 +3,7 @@
 Command-line client for [Sourcegraph](https://github.com/context4ai/sourcegraph): search and read code at a pinned commit, register and manage repositories, and change personal and site settings. It uses the site's HTTP API, so it can do what the website does, with the same permissions.
 
 ```bash
-npm i -g https://github.com/context4ai/sourcegraph/releases/latest/download/sourcegraph-cli.tgz
+npm i -g @c4a/sourcegraph
 sourcegraph login            # approve in the browser; a 90-day token is saved
 sourcegraph search -r context4ai/sourcegraph -g '*.go' 'func main'
 ```

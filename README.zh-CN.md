@@ -66,7 +66,7 @@ curl -s -X POST 'https://context4ai.org/sourcegraph/api/search?repo=context4ai/c
 也可以使用 CLI 和 Agent Skill：
 
 ```sh
-npm i -g https://github.com/context4ai/sourcegraph/releases/latest/download/sourcegraph-cli.tgz
+npm i -g @c4a/sourcegraph
 sourcegraph search -r context4ai/sourcegraph -g '*.go' 'func main'
 npx skills add context4ai/sourcegraph --skill sourcegraph   # Claude Code、Codex、Cursor 等
 ```

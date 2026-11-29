@@ -54,9 +54,7 @@
   "site_aliases": {},
   "topology_diagram": false,
   "cli": {
-    "package": "@c4a/sourcegraph",
-    "registry": "https://registry.npmjs.org",
-    "install": "npm i -g https://github.com/context4ai/sourcegraph/releases/latest/download/sourcegraph-cli.tgz"
+    "package": "@c4a/sourcegraph"
   },
   "skill": {
     "name": "sourcegraph",
