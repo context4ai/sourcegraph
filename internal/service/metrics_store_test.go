@@ -82,7 +82,12 @@ func TestMinuteLinesWrittenAfterMidnightAreCounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	yesterday := time.Now().UTC().Truncate(24*time.Hour).Unix() - 60 // 23:59 UTC yesterday
+	now := time.Now().UTC()
+	if now.Sub(now.Truncate(24*time.Hour)) > 23*time.Hour+55*time.Minute {
+		// The last minute of yesterday would be older than the 24-hour window.
+		t.Skip("too close to midnight UTC")
+	}
+	yesterday := now.Truncate(24*time.Hour).Unix() - 60 // 23:59 UTC yesterday
 	s := &Service{Root: root, boot: "pod-a/1", metrics: Metrics{queue: make(chan observation, 1)}}
 	s.UseLogFiles(w)
 	s.metrics.buckets = map[int64]*Bucket{yesterday: {Minute: yesterday, ByOperation: map[string]Metric{"search": {Requests: 5}}, ByRepo: map[string]Metric{}}}

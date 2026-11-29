@@ -10,6 +10,7 @@ on:
         type: string
 permissions:
   contents: write
+  id-token: write
 jobs:
   cli:
     runs-on: ubuntu-latest
@@ -39,9 +40,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" cli/sourcegraph-cli.tgz --clobber
+      # NPM_TOKEN publishes the first version; once npm lists this workflow as
+      # a trusted publisher of @c4a/sourcegraph, the token can be removed and
+      # PUBLISH_WITH_OIDC set to true.
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        if: env.NODE_AUTH_TOKEN != ''
+          OIDC: ${{ vars.PUBLISH_WITH_OIDC }}
+        if: env.NODE_AUTH_TOKEN != '' || env.OIDC == 'true'
         working-directory: cli
-        run: npm publish --access public
+        run: |
+          npm install -g npm@11
+          if npm view "@c4a/sourcegraph@$(node -p "require('./package.json').version")" version >/dev/null 2>&1; then
+            echo "This version is already on npm."
+          else
+            npm publish --access public --provenance
+          fi
