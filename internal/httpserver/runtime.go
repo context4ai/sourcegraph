@@ -245,6 +245,12 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			browserAuth.ServeHTTP(w, r)
 			return
 		}
+		if (r.URL.Path == "/robots.txt" || r.URL.Path == Prefix+"/robots.txt") && (r.Method == "GET" || r.Method == "HEAD") {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			_, _ = io.WriteString(w, RobotsTxt)
+			return
+		}
 		if r.URL.Path == Prefix+"/healthz" {
 			fallback.ServeHTTP(w, r)
 			return
