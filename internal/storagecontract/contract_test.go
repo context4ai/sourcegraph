@@ -160,6 +160,125 @@ func TestBackendContract(t *testing.T) {
 			if _, e = auth.ConsumeFlow(ctx, "once", "browser", time.Now()); !errors.Is(e, sso.ErrNotFound) {
 				t.Fatal("flow replay", e)
 			}
+			temporaryKeyContract(t, ctx, auth)
 		})
+	}
+}
+
+type temporaryKeys interface {
+	sso.APIKeyStore
+	sso.TemporaryKeyStore
+	FindAPIKey(context.Context, string) (sso.APIKey, error)
+}
+
+// temporaryKeyContract: temporary keys follow their parent, keep their
+// scope, extend monotonically, and CLI codes are taken once.
+func temporaryKeyContract(t *testing.T, ctx context.Context, auth sso.Store) {
+	store, ok := auth.(temporaryKeys)
+	if !ok {
+		t.Fatal("store does not keep temporary keys")
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	at := func(d time.Duration) *time.Time { v := now.Add(d); return &v }
+	key := func(id, parent string, tags []string, expires time.Duration) sso.APIKey {
+		k := sso.APIKey{ID: id, UserID: "u1", Name: id, Hash: "hash-" + id, Created: now, Tags: tags}
+		if parent != "" {
+			k.Temporary, k.ReadOnly, k.ParentID, k.Expires, k.MaxExpires = true, true, parent, at(expires), at(24*time.Hour)
+		}
+		return k
+	}
+	create := func(keys ...sso.APIKey) {
+		t.Helper()
+		for _, k := range keys {
+			if e := store.CreateAPIKey(ctx, k); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
+	create(key("p", "", []string{"app"}, 0), key("q", "", []string{"other"}, 0),
+		key("t1", "p", []string{"app"}, time.Hour), key("t2", "p", []string{"other"}, time.Hour),
+		key("t3", "q", []string{"app"}, time.Hour), key("t4", "q", nil, -time.Minute))
+	if _, e := store.GetAPIKey(ctx, "u2", "p"); !errors.Is(e, sso.ErrNotFound) {
+		t.Fatal("foreign key returned", e)
+	}
+	if n, e := store.CountTemporaryAPIKeys(ctx, "u1", now); e != nil || n != 3 {
+		t.Fatalf("live temporary keys: %d %v", n, e)
+	}
+	if e := store.ExtendAPIKey(ctx, "t1", now.Add(3*time.Hour)); e != nil {
+		t.Fatal(e)
+	}
+	if e := store.ExtendAPIKey(ctx, "t1", now.Add(2*time.Hour)); e != nil {
+		t.Fatal(e)
+	}
+	if k, e := store.FindAPIKey(ctx, "hash-t1"); e != nil || !k.Expires.Equal(now.Add(3*time.Hour)) {
+		t.Fatalf("extension: %v %v", k.Expires, e)
+	}
+	if k, e := store.GetAPIKey(ctx, "u1", "t1"); e != nil || !k.Expires.Equal(now.Add(3*time.Hour)) || !k.Temporary || k.ParentID != "p" {
+		t.Fatalf("extension by id: %+v %v", k, e)
+	}
+	if ok, e := store.UpdateAPIKeyScope(ctx, "u1", "t1", nil, false); ok || e != nil {
+		t.Fatalf("temporary key rescoped: %v %v", ok, e)
+	}
+	if ok, e := store.UpdateAPIKeyScope(ctx, "u1", "p", []string{"app"}, true); !ok || e != nil {
+		t.Fatalf("rescope parent: %v %v", ok, e)
+	}
+	for _, id := range []string{"t1", "t2"} {
+		if _, e := store.GetAPIKey(ctx, "u1", id); !errors.Is(e, sso.ErrNotFound) {
+			t.Fatalf("%s survived its parent's rescope: %v", id, e)
+		}
+		if _, e := store.FindAPIKey(ctx, "hash-"+id); !errors.Is(e, sso.ErrNotFound) {
+			t.Fatalf("%s digest survived: %v", id, e)
+		}
+	}
+	// Rename: p changes and loses t1/t2, t3 (of the unchanged q) holds the
+	// tag and is deleted: four keys, each counted once.
+	create(key("t1", "p", []string{"app"}, time.Hour), key("t2", "p", []string{"other"}, time.Hour))
+	if n, e := store.RenameScopeTag(ctx, "app", "application", true); e != nil || n != 4 {
+		t.Fatalf("rename: %d %v", n, e)
+	}
+	if k, e := store.GetAPIKey(ctx, "u1", "p"); e != nil || len(k.Tags) != 1 || k.Tags[0] != "application" {
+		t.Fatalf("renamed parent: %+v %v", k, e)
+	}
+	if _, e := store.GetAPIKey(ctx, "u1", "q"); e != nil {
+		t.Fatal("unchanged key deleted", e)
+	}
+	create(key("t5", "q", nil, time.Hour))
+	if ok, e := store.DeleteAPIKey(ctx, "u1", "q"); !ok || e != nil {
+		t.Fatalf("delete parent: %v %v", ok, e)
+	}
+	if _, e := store.GetAPIKey(ctx, "u1", "t5"); !errors.Is(e, sso.ErrNotFound) {
+		t.Fatal("temporary key survived its parent", e)
+	}
+
+	// Codes are taken at most once, also concurrently; an expired one is not.
+	if e := store.PutCLICode(ctx, sso.CLICode{ID: "cli-code:once", Kind: "cli-code", UserID: "u1", ParentID: "p", Client: "test", Created: now, Expires: now.Add(time.Minute)}); e != nil {
+		t.Fatal(e)
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	taken := 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, e := store.TakeCLICode(ctx, "cli-code:once", now)
+			mu.Lock()
+			defer mu.Unlock()
+			if e == nil && c.ParentID == "p" {
+				taken++
+			} else if !errors.Is(e, sso.ErrNotFound) {
+				t.Errorf("take: %v", e)
+			}
+		}()
+	}
+	wg.Wait()
+	if taken != 1 {
+		t.Fatalf("code taken %d times", taken)
+	}
+	if e := store.PutCLICode(ctx, sso.CLICode{ID: "cli-code:old", Kind: "cli-code", UserID: "u1", ParentID: "p", Created: now, Expires: now.Add(time.Minute)}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := store.TakeCLICode(ctx, "cli-code:old", now.Add(2*time.Minute)); !errors.Is(e, sso.ErrNotFound) {
+		t.Fatal("expired code taken", e)
 	}
 }

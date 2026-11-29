@@ -50,3 +50,43 @@ func TestSQLStoreAPIKeyScopes(t *testing.T) {
 		t.Fatalf("hash copy not renamed: %+v", found)
 	}
 }
+
+// SQL has no TTL index: the periodic prune removes temporary keys past their
+// expiry and unused CLI codes; keys without an expiry stay.
+func TestSQLPruneRemovesExpiredTemporaryKeysAndCodes(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlstore.Open(ctx, "sqlite", filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &SQLStore{DB: db}
+	past, future := time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+	for _, k := range []APIKey{
+		{ID: "p", UserID: "u", Hash: "hp", Created: time.Now()},
+		{ID: "old", UserID: "u", Hash: "ho", Created: time.Now(), Temporary: true, ReadOnly: true, ParentID: "p", Expires: &past, MaxExpires: &future},
+		{ID: "live", UserID: "u", Hash: "hl", Created: time.Now(), Temporary: true, ReadOnly: true, ParentID: "p", Expires: &future, MaxExpires: &future},
+	} {
+		if err := s.CreateAPIKey(ctx, k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PutCLICode(ctx, CLICode{ID: "cli-code:x", Kind: "cli-code", Expires: past}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Prune(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"p": true, "old": false, "live": true} {
+		if _, err := s.GetAPIKey(ctx, "u", id); (err == nil) != want {
+			t.Errorf("%s kept=%v", id, err == nil)
+		}
+	}
+	if _, err := s.FindAPIKey(ctx, "ho"); err == nil {
+		t.Error("expired digest kept")
+	}
+	var c CLICode
+	if err := db.Get(ctx, "cli_codes", "cli-code:x", &c); err == nil {
+		t.Error("expired code kept")
+	}
+}

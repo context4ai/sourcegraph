@@ -4,6 +4,7 @@ package deployment
 import (
 	_ "embed"
 	"encoding/json"
+	"strings"
 )
 
 //go:embed deployment.json
@@ -36,9 +37,24 @@ type Defaults struct {
 	// The website's sites; the rest of the profile is read by the website and
 	// the CLI build.
 	Sites []struct {
-		ID  string `json:"id"`
-		URL string `json:"url"`
+		ID      string   `json:"id"`
+		URL     string   `json:"url"`
+		Aliases []string `json:"aliases,omitempty"`
 	} `json:"sites"`
+}
+
+// SiteAddresses are the API base addresses of every configured site, aliases
+// included (the CLI's SOURCEGRAPH_URL form, without a trailing slash).
+func (d Defaults) SiteAddresses() []string {
+	var out []string
+	for _, s := range d.Sites {
+		for _, raw := range append([]string{s.URL}, s.Aliases...) {
+			if raw != "" {
+				out = append(out, strings.TrimSuffix(raw, "/"))
+			}
+		}
+	}
+	return out
 }
 
 func Load() Defaults {

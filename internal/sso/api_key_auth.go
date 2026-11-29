@@ -32,7 +32,9 @@ func (h *Handler) AuthorizeAPIKey(w http.ResponseWriter, r *http.Request) (*http
 }
 
 // tokenSession resolves a personal API token to its enabled owner, with the
-// owner's current role, for routes that accept a browser session.
+// owner's current role, for routes that accept a browser session. Those are
+// account, settings and management routes: a read-only token is refused
+// (ErrTokenReadOnly).
 func (h *Handler) tokenSession(r *http.Request) (Session, User, error) {
 	raw, ok := bearerAPIKey(r)
 	if !ok {
@@ -41,6 +43,9 @@ func (h *Handler) tokenSession(r *http.Request) (Session, User, error) {
 	g, err := h.confirmAPIKey(r.Context(), digest(raw))
 	if err != nil {
 		return Session{}, g.user, err
+	}
+	if g.key.ReadOnly {
+		return Session{}, g.user, ErrTokenReadOnly
 	}
 	expires := time.Time{}
 	if g.key.Expires != nil {

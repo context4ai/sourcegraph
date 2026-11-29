@@ -23,6 +23,10 @@ Sourcegraph indexes registered Git repositories so agents can search and read th
 
 A token acts as its owner: it reads what the owner can read, manages repositories the owner manages, and administers the site only while the owner is a site administrator. A token can be narrowed to repositories with given tags and/or to non-public repositories (its visibility scope); repositories outside it answer `REPOSITORY_OUTSIDE_TOKEN_SCOPE`. Without a token, a registered repository that is not public answers `REPOSITORY_SIGN_IN_REQUIRED` and names managers who can make it public: tell the user to sign in (`sourcegraph login`) or configure a token, not that the repository is unregistered. Never print or log tokens.
 
+### Authorize a command line from MCP
+
+When only MCP is configured (its token stays in the MCP configuration) and a command line in the same environment needs the HTTP API, call `authorize_cli` (optional `client`, e.g. its name). Pass the returned `code` and `host` to that command line only; it exchanges the code once with `POST <host><exchange_path>` (no sign-in) and keeps the temporary token itself, using `host` as its `SOURCEGRAPH_URL`. The code is single use and valid 10 minutes; the token is read-only (retrieval and contents preparation), lasts 3 hours after its last use and at most 24 hours. Never show or store the code or token in the conversation. A temporary token's own MCP connection cannot authorize another (`authorize_cli` is not listed); `TEMPORARY_TOKEN_LIMIT` means the user holds 20 already: report it.
+
 ## Query
 
 | Goal | MCP tool | CLI |

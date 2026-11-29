@@ -32,7 +32,8 @@ type people struct {
 	mu       sync.Mutex
 	users    map[string]sso.User
 	sessions map[string]sso.Session
-	keys     map[string]sso.APIKey
+	keys     map[string]sso.APIKey // by digest
+	codes    map[string]sso.CLICode
 	access   sso.AccessControl
 	finds    int // FindAPIKey calls
 }

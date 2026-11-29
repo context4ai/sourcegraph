@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	deployment "github.com/context4ai/sourcegraph/config"
 	"github.com/context4ai/sourcegraph/internal/codesources"
 	"github.com/context4ai/sourcegraph/internal/config"
 	"github.com/context4ai/sourcegraph/internal/contract"
@@ -43,19 +44,23 @@ func RuntimeWithBootstrap(c config.Config, log *slog.Logger, s *service.Service,
 	return runtime(c, log, s, token, settings, bootstrap)
 }
 func runtime(c config.Config, log *slog.Logger, s *service.Service, token string, settings *sitesettings.Service, bootstrap *sso.Bootstrap, auth ...*sso.Handler) http.Handler {
+	// currentAuth is the browser sign-in in effect (it changes after setup).
+	currentAuth := func() *sso.Handler {
+		if bootstrap != nil {
+			return bootstrap.Current()
+		}
+		if len(auth) > 0 {
+			return auth[0]
+		}
+		return nil
+	}
 	if s != nil {
 		syncSummary = s.SyncSummary
 		readerSnapshots = s.ReaderSnapshotSummary
 		prepareAudit = s.PrepareAuditOf
 		// Messages to callers who cannot see a repository name its managers.
 		s.ManagerNames = func(ctx context.Context, ids []string) []string {
-			var h *sso.Handler
-			if len(auth) > 0 {
-				h = auth[0]
-			}
-			if bootstrap != nil {
-				h = bootstrap.Current()
-			}
+			h := currentAuth()
 			if h == nil {
 				return nil
 			}
@@ -65,11 +70,18 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 	fallback := foundation(c, log)
 	limits := &websiteLimits{}
 	proxies := c.TrustedProxies()
+	// The deployment's own addresses, which a forwarded request may name.
+	siteAddresses := deployment.Load().SiteAddresses()
 	mcpserver.ConfigureListener(c.ListenHost, c.Proxied)
 	mcpHandler := mcpserver.New(s)
+	// Personal-token and anonymous connections list authorize_cli; it needs a
+	// personal token that is not itself temporary.
+	cli := mcpserver.WithAuthorizeCLI(func(ctx context.Context, client string) (any, error) {
+		return authorizeCLI(ctx, currentAuth(), limits, log, c, client)
+	})
 	// Discovery routing hides prepare from tokens that cannot use it; this guard
 	// still checks each call's repository and bounds the rate per token.
-	personalMCP := mcpserver.NewWithPrepareAuthorization(s, func(ctx context.Context, repo string, contentOnly bool) (context.Context, error) {
+	personalPrepare := func(ctx context.Context, repo string, contentOnly bool) (context.Context, error) {
 		ctx, err := recheck(ctx)
 		if err != nil {
 			return ctx, err
@@ -82,15 +94,25 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			// Readers have their own limits; this only bounds bursts.
 			return mcpserver.WithPrepareAccess(ctx, access), limits.readerBurst(ctx)
 		}
-		if !limits.allow(identity.Actor(ctx), "prepare", 10, 60) {
+		if !limits.allow(limitActor(ctx), "prepare", 10, 60) {
 			return ctx, contract.Fail("RATE_LIMITED", "Retry preparation after one minute.", 429)
 		}
 		return mcpserver.WithPrepareAccess(ctx, access), nil
+	}
+	personalMCP := mcpserver.NewWithPrepareAuthorization(s, personalPrepare, cli)
+	// A temporary (read-only) token gets the retrieval tools and content
+	// preparation only: no management tools, no authorize_cli.
+	temporaryMCP := mcpserver.NewWithPrepareAuthorization(s, func(ctx context.Context, repo string, contentOnly bool) (context.Context, error) {
+		if !contentOnly {
+			return ctx, tokenReadOnly()
+		}
+		return personalPrepare(ctx, repo, contentOnly)
 	})
+	temporaryReadMCP := mcpserver.NewReadOnly(s)
 	preparers := &preparerCache{}
-	readOnlyMCP := mcpserver.NewReadOnly(s)
+	readOnlyMCP := mcpserver.NewReadOnly(s, cli)
 	// Without a token, prepare is listed only to say how to sign in.
-	anonymousMCP := mcpserver.NewSignInToPrepare(s)
+	anonymousMCP := mcpserver.NewSignInToPrepare(s, cli)
 	// Authenticated MCP callers also get the management tools, which call
 	// this site's own API (self) with the caller's Authorization header.
 	var self http.Handler
@@ -142,7 +164,7 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		rec := httptest.NewRecorder()
 		self.ServeHTTP(rec, req)
 		return rec.Code, rec.Body.Bytes()
-	})
+	}, cli)
 
 	expected := sha256.Sum256([]byte(token))
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,12 +173,16 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			c.WebsitePublicRead = settings.PublicRead()
 		}
 		c.WebsitePublicPrepare = false
-		var browserAuth *sso.Handler
-		if len(auth) > 0 {
-			browserAuth = auth[0]
-		}
-		if bootstrap != nil {
-			browserAuth = bootstrap.Current()
+		browserAuth := currentAuth()
+		if r.URL.Path == cliTokenExchange {
+			// Exchanging a code is anonymous; bound how often one client may.
+			if !limits.allow(anonymousActor(r, proxies), "cli-exchange", 20, 3000) {
+				w.Header().Set("Retry-After", "60")
+				writeError(w, "", 429, "RATE_LIMITED", "Too many exchange requests; retry after one minute.")
+				return
+			}
+			cliExchange(w, r, browserAuth, log, c.ReadOnly, clientAddress(r, proxies...))
+			return
 		}
 		if cliLoginRoute(r.URL.Path) {
 			// Starting a sign-in is anonymous; bound how often one client may.
@@ -316,10 +342,20 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			if !ok {
 				return
 			}
+			// A temporary token only retrieves and prepares content.
+			if identity.ReadOnlyToken(r.Context()) && !readOnlyRoute(r) {
+				writeError(w, id, 403, "TOKEN_READ_ONLY", "This temporary token is read-only: it may search, read and prepare content only.")
+				return
+			}
 			// The token acts as its owner: the same gate a session passes.
 			if strings.HasPrefix(r.URL.Path, Prefix+"/api/admin/") && !publicRead(r) && !delegatedRoute(r) && !identity.IsAdmin(r.Context()) {
 				writeError(w, id, 403, "ACCESS_DENIED", "Administrator permission is required.")
 				return
+			}
+			// Admitted: only now a temporary token's use extends it. HTTP
+			// preparation extends after its own permission checks below.
+			if !(r.Method == "POST" && r.URL.Path == Prefix+"/api/admin/v1/repo/prepare") {
+				browserAuth.TouchAPIKey(r.Context(), r.Header.Get("Authorization"))
 			}
 			personal = true
 		}
@@ -373,11 +409,23 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 				site = browserAuth.SiteURL(r)
 			}
 			origin := strings.TrimSuffix(site, publicsite.Base(r))
-			r = r.WithContext(service.WithSiteURL(r.Context(), origin+publicsite.External(r, Prefix)))
+			api := origin + publicsite.External(r, Prefix)
+			cliBase := api
+			if ps := publicsite.From(r.Context()); ps.Base != "" {
+				// An extra public site is reached on its own origin.
+				cliBase = ps.Origin + publicsite.External(r, Prefix)
+			}
+			r = r.WithContext(withCLIHost(service.WithSiteURL(r.Context(), api), cliHost(r, cliBase, proxies, siteAddresses)))
 		}
 		if r.URL.Path == Prefix+"/mcp" {
 			r.Body = http.MaxBytesReader(w, r.Body, c.MaxBodyBytes)
-			if personal && r.URL.Query().Get("tools") != "read" {
+			if personal && identity.ReadOnlyToken(r.Context()) {
+				if readerPrepareOn(s) || preparers.allowed(r.Context(), s) {
+					temporaryMCP.ServeHTTP(w, r)
+				} else {
+					temporaryReadMCP.ServeHTTP(w, r)
+				}
+			} else if personal && r.URL.Query().Get("tools") != "read" {
 				managedMCP.ServeHTTP(w, r)
 			} else if personal && (readerPrepareOn(s) || preparers.allowed(r.Context(), s)) {
 				personalMCP.ServeHTTP(w, r)
@@ -480,6 +528,10 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 				if readerPrepareOn(s) {
 					// Ordinary readers may prepare content (reader_prepare setting).
 					operations = append(operations, "prepare-content-reader")
+				}
+				if browserAuth != nil {
+					// authorize_cli and POST /auth/cli/exchange (temporary tokens).
+					operations = append(operations, "cli-authorization")
 				}
 				result = map[string]any{"Protocol": "zoekt-single-repo-v1", "Operations": operations, "Authentication": "access-policy", "SearchProfile": "text-no-ctags", "SymbolSearch": false, "ChunkMatches": false}
 			}
@@ -613,13 +665,20 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 				}
 				if decode(&q) {
 					access := service.PrepareManager
-					if anonymous {
+					if identity.ReadOnlyToken(r.Context()) && q.Kind != "content" {
+						err = tokenReadOnly()
+					} else if anonymous {
 						err = limits.authorizePrepare(r, c)
 					} else {
 						access, err = s.PrepareAccess(r.Context(), repo, q.Kind == "content")
 					}
 					if err == nil && access == service.PrepareReader {
 						err = limits.readerBurst(r.Context())
+					}
+					if err == nil && identity.ReadOnlyToken(r.Context()) {
+						if h := currentAuth(); h != nil {
+							h.TouchAPIKey(r.Context(), r.Header.Get("Authorization"))
+						}
 					}
 					if err == nil && access == service.PrepareReader {
 						result, err = s.ReaderPrepareContent(r.Context(), repo, q.Commit, q.Group, ":content", r.Header.Get("Idempotency-Key"))
