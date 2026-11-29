@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -193,6 +194,17 @@ func run() error {
 	c.ListenHost, _, e = net.SplitHostPort(listen)
 	if e != nil {
 		return errors.New("invalid listen address")
+	}
+	// Gateways in front of the service (comma-separated CIDRs) whose
+	// X-Forwarded-For names the client: anonymous limits and the query
+	// error log then see each client instead of the gateway.
+	for _, cidr := range strings.Split(os.Getenv("SOURCEGRAPH_TRUSTED_PROXIES"), ",") {
+		if cidr = strings.TrimSpace(cidr); cidr != "" {
+			if p, err := netip.ParsePrefix(cidr); err != nil || p != p.Masked() {
+				return fmt.Errorf("SOURCEGRAPH_TRUSTED_PROXIES: %q is not a canonical CIDR prefix", cidr)
+			}
+			c.TrustedProxyCIDRs = append(c.TrustedProxyCIDRs, cidr)
+		}
 	}
 	handler := httpserver.RuntimeWithBootstrap(c, background.Logger, backend, token, settings, bootstrap)
 	server := &http.Server{Addr: listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 120 * time.Second, WriteTimeout: 125 * time.Second, IdleTimeout: 60 * time.Second}

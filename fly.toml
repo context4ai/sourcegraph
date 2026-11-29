@@ -11,6 +11,8 @@ kill_timeout = '30s'
   SOURCEGRAPH_ORIGIN = 'https://context4ai-sourcegraph.fly.dev'
   SOURCEGRAPH_SEED_DEMO = 'true'
   SOURCEGRAPH_MIN_FREE_BYTES = '1073741824'
+  # The portal reaches the service over Fly's private network and names the client.
+  SOURCEGRAPH_TRUSTED_PROXIES = 'fdaa::/16'
 
 [[mounts]]
   source = 'sourcegraph_data'

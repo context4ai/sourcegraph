@@ -96,7 +96,13 @@ async function offerLatest(){
  try{
   const out=await API.request(endpoint('resolve'),{method:'POST',body:{},signal:controller.signal});
   if(seq!==state.seq||!FULL_SHA.test(out.commit||'')||out.commit===requested)return;
-  if(state.path){try{await API.request(endpoint('read'),{method:'POST',body:{Revision:out.commit,Path:state.path,StartLine:1,EndLine:1},signal:controller.signal});}catch(e){if(!['NOT_A_FILE','BINARY_FILE','UNSUPPORTED_TEXT_ENCODING','FILE_LINE_TOO_LARGE'].includes(e.code))return;}}
+  if(state.path){
+   // The parent directory at the latest commit must still hold the path.
+   const parent=state.path.split('/').slice(0,-1).join('/');
+   let after='',found=false;
+   for(let page=0;page<20&&!found;page++){const list=await API.request(endpoint('list'),{method:'POST',body:{Revision:out.commit,Path:parent,First:1000,After:after},signal:controller.signal});found=(list.Entries||[]).some(e=>e.Path===state.path);if(!list.HasMoreResults||!list.NextCursor)break;after=list.NextCursor;}
+   if(!found)return;
+  }
   const link=$('#read-latest');if(seq!==state.seq||!link)return;
   link.href=latestURL(state.repo,state.path,state.sel,requested);link.classList.remove('hidden');
  }catch(e){}
@@ -134,12 +140,14 @@ function renderTree(){
  $('#tree').querySelectorAll('[data-more]').forEach(b=>b.onclick=()=>loadDir(b.dataset.more,true));
  $('#tree').querySelectorAll('[data-retry-dir]').forEach(b=>b.onclick=()=>loadDir(b.dataset.retryDir,!!state.dirs.get(b.dataset.retryDir)?.entries.length));
 }
+// The kind of path in the loaded listing of dir, or '' when not listed (yet).
+function entryKind(dir,path){const e=(state.dirs.get(dir)?.entries||[]).find(x=>x.Path===path);return e?e.Kind:'';}
 async function loadDir(path,more=false){
- let node=state.dirs.get(path);if(node?.busy)return;if(!node){node={entries:[],busy:false,more:false,cursor:'',error:''};state.dirs.set(path,node);}
- node.busy=true;node.error='';renderTree();const seq=state.seq;
+ let node=state.dirs.get(path);if(node?.busy)return;if(!node){node={entries:[],busy:false,more:false,cursor:'',error:'',failure:null};state.dirs.set(path,node);}
+ node.busy=true;node.error='';node.failure=null;renderTree();const seq=state.seq;
  try{const out=await API.request(endpoint('list'),{method:'POST',body:{Revision:state.commit,Path:path,First:100,After:more?node.cursor:''},signal:controller.signal});if(seq!==state.seq)return;if(out.Commit!==state.commit||!Array.isArray(out.Entries))throw new Error('Directory response does not match the requested commit.');if(out.HasMoreResults&&(!out.NextCursor||out.NextCursor===node.cursor))throw new Error('Invalid directory continuation cursor.');
   node.entries=more?[...node.entries,...out.Entries]:out.Entries;node.cursor=out.NextCursor||'';node.more=out.HasMoreResults===true;
- }catch(e){if(seq===state.seq&&e.name!=='AbortError')node.error=e.message;}finally{node.busy=false;if(seq===state.seq){renderTree();if(state.directory)renderDirectory();}}
+ }catch(e){if(seq===state.seq&&e.name!=='AbortError'){node.error=e.message;node.failure=e;}}finally{node.busy=false;if(seq===state.seq){renderTree();if(state.directory)renderDirectory();}}
 }
 function renderDirectory(){
  const node=state.dirs.get(state.path);if(!node){$('#blob').innerHTML='<p class="p-4 text-muted">'+t('读取目录中…','Loading directory…')+'</p>';return;}
@@ -172,10 +180,16 @@ async function init(){
   history.replaceState(null,'',currentURL());renderHead();
   loadHost(state.repo);
   const dirs=[''];const parts=state.path.split('/').filter(Boolean);for(let i=1;i<parts.length;i++){const path=parts.slice(0,i).join('/');dirs.push(path);state.open.add(path);}
-  // Only direct ancestors are loaded, never the whole repository tree.
-  const directoryRequests=dirs.map(dir=>loadDir(dir));
-  if(!state.path){state.directory=true;await Promise.all(directoryRequests);notify(pinWarning);renderHead();renderDirectory();renderExtent();}
-  else{await loadLines(...readWindow(state.sel),true);await Promise.all(directoryRequests);}
+  // Only direct ancestors are loaded, never the whole repository tree. The
+  // root listing first shows whether the commit is readable at all: one
+  // refusal is reported once, without further requests.
+  await loadDir('');if(seq!==state.seq)return;
+  const root=state.dirs.get('');if(root?.failure){error(root.failure);return;}
+  await Promise.all(dirs.slice(1).map(dir=>loadDir(dir)));if(seq!==state.seq)return;
+  // The parent listing says whether the path is a directory, so a directory is not read as a file.
+  const isDir=!state.path||entryKind(dirs[dirs.length-1],state.path)==='directory';
+  if(isDir){state.directory=true;if(state.path)await loadDir(state.path);if(seq!==state.seq)return;notify(pinWarning);renderHead();renderDirectory();renderExtent();}
+  else await loadLines(...readWindow(state.sel),true);
  }catch(e){if(seq===state.seq&&e.name!=='AbortError')error(e);}
 }
 init();

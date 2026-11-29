@@ -75,6 +75,7 @@ var callerInputCodes = map[string]bool{
 	"INVALID_REVISION": true, "INVALID_LINE_RANGE": true, "LINE_RANGE_NOT_SATISFIABLE": true,
 	"INVALID_READ_ITEMS": true, "READ_BUDGET_EXCEEDED": true,
 	"DIFF_TOO_LARGE": true, "FILE_TOO_LARGE": true, "DIRECTORY_LIMIT": true, "NOT_A_DIRECTORY": true,
+	"BINARY_FILE": true,
 }
 
 func Fail(code, message string, status int) error {

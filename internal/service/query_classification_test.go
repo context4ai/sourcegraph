@@ -195,11 +195,11 @@ func (l *lockedBuffer) String() string {
 
 // One service failure makes the batch an error, logged with that item's code.
 func TestReadManyMixedItemsLogTheServiceFailure(t *testing.T) {
-	s, _, _, _ := readManyFixture(t, map[string]string{"ok.txt": "hello\n", "bin.dat": "a\x00b\n"})
+	s, _, _, _ := readManyFixture(t, map[string]string{"ok.txt": "hello\n", "latin.txt": "caf\xe9\n"})
 	store := &querylog.FileStore{Path: filepath.Join(t.TempDir(), "errors.json")}
 	s.QueryLogs = querylog.New(store)
-	result, err := s.ReadMany(context.Background(), "org/repo", "main", []contract.ReadItemRequest{{Path: "missing.txt", StartLine: 1, EndLine: 2}, {Path: "bin.dat", StartLine: 1, EndLine: 2}})
-	if err != nil || result.Items[0].Error == nil || result.Items[1].Error == nil || result.Items[1].Error.Code != "BINARY_FILE" {
+	result, err := s.ReadMany(context.Background(), "org/repo", "main", []contract.ReadItemRequest{{Path: "missing.txt", StartLine: 1, EndLine: 2}, {Path: "latin.txt", StartLine: 1, EndLine: 2}})
+	if err != nil || result.Items[0].Error == nil || result.Items[1].Error == nil || result.Items[1].Error.Code != "UNSUPPORTED_TEXT_ENCODING" {
 		t.Fatalf("result: %+v %v", result, err)
 	}
 	if o := readManyObservation(t, s); !o.failed || o.warned {
@@ -209,7 +209,7 @@ func TestReadManyMixedItemsLogTheServiceFailure(t *testing.T) {
 	stop()
 	s.QueryLogs.Run(bg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	rows, _ := store.Read(context.Background())
-	if len(rows) != 1 || rows[0].Level != "error" || rows[0].Code != "BINARY_FILE" {
+	if len(rows) != 1 || rows[0].Level != "error" || rows[0].Code != "UNSUPPORTED_TEXT_ENCODING" {
 		t.Fatalf("log: %+v", rows)
 	}
 }
