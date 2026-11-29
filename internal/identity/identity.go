@@ -135,3 +135,17 @@ func TokenScope(ctx context.Context) (Scope, bool) {
 	s, ok := ctx.Value(scopeKey{}).(Scope)
 	return s, ok
 }
+
+type readOnlyKey struct{}
+
+// WithReadOnlyToken records whether the personal token that authenticated the
+// request is read-only (a temporary command-line token): it may retrieve and
+// prepare content, nothing else.
+func WithReadOnlyToken(ctx context.Context, readOnly bool) context.Context {
+	return context.WithValue(ctx, readOnlyKey{}, readOnly)
+}
+
+func ReadOnlyToken(ctx context.Context) bool {
+	value, _ := ctx.Value(readOnlyKey{}).(bool)
+	return value
+}

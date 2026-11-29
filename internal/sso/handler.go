@@ -47,7 +47,17 @@ type Handler struct {
 	// queryAuth caches authentications for retrieval requests (query_auth.go).
 	queryAuth     *queryAuthCache
 	queryAuthOnce sync.Once
+	// now is token time (expiry, temporary-key extension); nil is the wall clock.
+	now func() time.Time
 }
+
+func (h *Handler) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
 type hmacKeys struct{ secret []byte }
 
 func (k hmacKeys) VerifySignature(_ context.Context, raw string) ([]byte, error) {
@@ -456,6 +466,8 @@ func (h *Handler) csrf(r *http.Request, s Session) bool {
 func (h *Handler) authError(w http.ResponseWriter, e error) {
 	if errors.Is(e, ErrRegistrationClosed) {
 		fail(w, 403, "REGISTRATION_CLOSED")
+	} else if errors.Is(e, ErrTokenReadOnly) {
+		fail(w, 403, "TOKEN_READ_ONLY")
 	} else if errors.Is(e, ErrNotFound) {
 		fail(w, 401, "AUTHENTICATION_REQUIRED")
 	} else {

@@ -1,6 +1,6 @@
 {
   "name": "@c4a/sourcegraph",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Command-line client for Sourcegraph: search and read code at pinned commits, register and manage repositories, personal and site settings.",
   "license": "MIT",
   "type": "module",

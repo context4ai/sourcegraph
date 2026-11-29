@@ -417,7 +417,7 @@ const C: Record<string, Command> = {
       return jsonOutput ? out : `Token ${key.name}: ${scopeText(out)}`;
     }
     const r = await ctx.client.call('/auth/api-keys', { query: { limit: 100 } });
-    return jsonOutput ? r : table((r.items || []).map((k: any) => ({ id: k.id, name: k.name, prefix: k.key_prefix, scope: scopeText(k), created: k.created_at, expires: k.expires_at })), ['id', 'name', 'prefix', 'scope', 'created', 'expires']);
+    return jsonOutput ? r : table((r.items || []).map((k: any) => ({ id: k.id, name: k.name, kind: k.temporary ? 'temporary, read-only' : 'personal', prefix: k.key_prefix, scope: scopeText(k), created: k.created_at, expires: k.expires_at })), ['id', 'name', 'kind', 'prefix', 'scope', 'created', 'expires']);
   } },
   tags: { usage: `tags                       tags on repositories you can see, with counts
   tags rename <old> <new>    rename on every repository with the tag (you must manage all of them, or be a site administrator); token scopes follow`, summary: 'List and rename repository tags', run: async (ctx, a) => {

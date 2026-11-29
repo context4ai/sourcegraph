@@ -96,6 +96,11 @@ func (c *queryAuthCache) store(id string, g queryGrant, at time.Time) {
 	if el := c.entries[id]; el != nil {
 		e := el.Value.(*queryAuthEntry)
 		if !at.Before(e.checked) {
+			// A lookup that started before a temporary key was extended
+			// read the older expiry; keep the later one.
+			if old := e.grant.key; old.Temporary && old.ID == g.key.ID && old.Expires != nil && (g.key.Expires == nil || old.Expires.After(*g.key.Expires)) {
+				g.key.Expires = old.Expires
+			}
 			e.grant, e.checked, e.refreshFailed = g, at, false
 		}
 		e.refreshing = false
@@ -105,6 +110,27 @@ func (c *queryAuthCache) store(id string, g queryGrant, at time.Time) {
 	c.entries[id] = c.lru.PushFront(&queryAuthEntry{id: id, grant: g, checked: at})
 	for c.lru.Len() > queryAuthMaxEntries {
 		c.remove(c.lru.Back())
+	}
+}
+
+// key returns the cached key of id without loading it.
+func (c *queryAuthCache) key(id string) (APIKey, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el := c.entries[id]; el != nil {
+		return el.Value.(*queryAuthEntry).grant.key, true
+	}
+	return APIKey{}, false
+}
+
+// extend records a temporary key's new expiry in its cached grant, so the
+// next uses neither see the old expiry nor extend again.
+func (c *queryAuthCache) extend(id string, expires time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el := c.entries[id]; el != nil {
+		e := el.Value.(*queryAuthEntry)
+		e.grant.key.Expires = &expires
 	}
 }
 
@@ -233,7 +259,7 @@ func (h *Handler) loadAPIKey(ctx context.Context, hash string) (queryGrant, erro
 	if err != nil {
 		return queryGrant{}, err
 	}
-	if !validKey(key, hash, time.Now()) {
+	if !validKey(key, hash, h.clock()) {
 		return queryGrant{}, ErrNotFound
 	}
 	user, err := h.store.GetUser(ctx, key.UserID)
@@ -297,7 +323,7 @@ func (h *Handler) AuthorizeAPIKeyForQuery(w http.ResponseWriter, r *http.Request
 	}
 	hash := digest(raw)
 	g, err := h.queryCache().get(r.Context(), "k:"+hash, func(ctx context.Context) (queryGrant, error) { return h.loadAPIKey(ctx, hash) })
-	if err == nil && !validKey(g.key, hash, time.Now()) {
+	if err == nil && !validKey(g.key, hash, h.clock()) {
 		err = ErrNotFound // expired since it was cached
 	}
 	if err != nil {
@@ -417,13 +443,14 @@ func apiKeyFromHeader(header string) (string, bool) {
 }
 
 // apiKeyIdentity is the request identity of a token acting as its owner. It
-// replaces any administrator markers and scope already in ctx, so a fresh
-// lookup can narrow an identity built from an earlier one.
+// replaces any administrator markers, scope and read-only marker already in
+// ctx, so a fresh lookup can narrow an identity built from an earlier one.
 func apiKeyIdentity(ctx context.Context, user User, key APIKey) context.Context {
 	next := identity.WithoutAdmin(identity.WithActor(ctx, "api-key:"+user.ID+":"+key.ID))
 	// The zero scope narrows nothing.
 	next = identity.WithScope(next, key.Scope())
-	if user.Role == roleAdmin {
+	next = identity.WithReadOnlyToken(next, key.ReadOnly)
+	if user.Role == roleAdmin && !key.ReadOnly {
 		// The token acts as its owner: an administrator's token administers.
 		next = identity.WithAdmin(identity.WithTokenOwnerAdmin(next))
 	}

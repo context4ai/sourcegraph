@@ -31,6 +31,14 @@ type APIKey struct {
 	// without either behave as before scopes existed.
 	Tags          []string `bson:"scope_tags,omitempty" json:"tags"`
 	ExcludePublic bool     `bson:"exclude_public,omitempty" json:"exclude_public"`
+	// Temporary keys are issued to a command line through authorize_cli
+	// (cli_tokens.go): read-only, created from the caller's key (ParentID)
+	// with its scope, valid TemporaryKeyIdle after their last use and never
+	// after MaxExpires. Keys without these fields behave as before.
+	Temporary  bool       `bson:"temporary,omitempty" json:"temporary"`
+	ReadOnly   bool       `bson:"read_only,omitempty" json:"read_only"`
+	ParentID   string     `bson:"parent_id,omitempty" json:"parent_id"`
+	MaxExpires *time.Time `bson:"max_expires_at,omitempty" json:"max_expires_at"`
 }
 
 // Scope is the identity scope this key grants.
@@ -41,11 +49,18 @@ func (k APIKey) Scope() identity.Scope {
 type APIKeyStore interface {
 	CreateAPIKey(context.Context, APIKey) error
 	ListAPIKeys(context.Context, string, string, int) ([]APIKey, error)
+	// DeleteAPIKey deletes the owner's key and the temporary keys created from
+	// it; true with an error when only deleting the temporary keys failed.
 	DeleteAPIKey(context.Context, string, string) (bool, error)
-	// UpdateAPIKeyScope changes the scope of the owner's key; false when missing.
+	// UpdateAPIKeyScope changes the scope of the owner's key and deletes the
+	// temporary keys created from it; false when missing or temporary (a
+	// temporary key keeps its parent's scope). True with an error: the scope
+	// changed but deleting the temporary keys failed.
 	UpdateAPIKeyScope(ctx context.Context, owner, id string, tags []string, excludePublic bool) (bool, error)
 	// RenameScopeTag adds `to` to every key scope holding `from` (without case)
-	// and, when dropFrom, removes `from`. It returns the number of keys changed.
+	// and, when dropFrom, removes `from`; temporary keys holding `from` and
+	// those created from a changed key are deleted instead. It returns the
+	// number of keys actually changed or deleted, each counted once.
 	RenameScopeTag(ctx context.Context, from, to string, dropFrom bool) (int, error)
 }
 
@@ -184,7 +199,24 @@ func (h *Handler) apiKeys(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "INVALID_API_KEY_INPUT")
 			return
 		}
+		if temporary, ok := h.store.(TemporaryKeyStore); ok {
+			// A temporary key keeps the scope copied from its parent; the
+			// store refuses it too, this names the reason.
+			key, err := temporary.GetAPIKey(ctx, user.ID, id)
+			if err == nil && key.Temporary {
+				fail(w, 400, "TEMPORARY_TOKEN_SCOPE_FIXED")
+				return
+			}
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				fail(w, 503, "API_KEY_STORAGE_UNAVAILABLE")
+				return
+			}
+		}
 		updated, err := store.UpdateAPIKeyScope(ctx, user.ID, id, tags, *input.ExcludePublic)
+		if updated {
+			// Also after a partial failure: the scope may have changed.
+			h.clearQueryAuth()
+		}
 		if err != nil {
 			fail(w, 503, "API_KEY_STORAGE_UNAVAILABLE")
 			return
@@ -193,19 +225,19 @@ func (h *Handler) apiKeys(w http.ResponseWriter, r *http.Request) {
 			fail(w, 404, "NOT_FOUND")
 			return
 		}
-		h.clearQueryAuth()
 		if tags == nil {
 			tags = []string{}
 		}
 		respond(w, 200, map[string]any{"id": id, "tags": tags, "exclude_public": *input.ExcludePublic})
 	case "DELETE":
 		deleted, err := store.DeleteAPIKey(ctx, user.ID, id)
+		if deleted {
+			// Also when deleting its temporary keys failed afterwards.
+			h.clearQueryAuth()
+		}
 		if err != nil {
 			fail(w, 503, "API_KEY_STORAGE_UNAVAILABLE")
 			return
-		}
-		if deleted {
-			h.clearQueryAuth()
 		}
 		// Missing and foreign-owned IDs deliberately have the same result.
 		respond(w, 200, map[string]bool{"deleted": deleted})
