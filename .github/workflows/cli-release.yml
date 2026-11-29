@@ -43,9 +43,10 @@ jobs:
       # NPM_TOKEN publishes the first version; once npm lists this workflow as
       # a trusted publisher of @c4a/sourcegraph, the token can be removed and
       # PUBLISH_WITH_OIDC set to true.
+      # With PUBLISH_WITH_OIDC the token is not passed, so npm uses OIDC.
       - name: Publish to npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ vars.PUBLISH_WITH_OIDC != 'true' && secrets.NPM_TOKEN || '' }}
           OIDC: ${{ vars.PUBLISH_WITH_OIDC }}
         if: env.NODE_AUTH_TOKEN != '' || env.OIDC == 'true'
         working-directory: cli
