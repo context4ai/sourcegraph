@@ -20,7 +20,9 @@ Never let two instances serve the same repository or share a data directory: ind
 
 `fly.toml` deploys one Source Graph Machine in `sin`, with 1 GB memory, auto-stop disabled, and a volume named `sourcegraph_data`. The starter volume should be at least 20 GB. Index memory and disk needs depend on repository size; observe real indexing before changing capacity. Do not scale this App to multiple Machines: Machines of one App would share repositories. For sharding, deploy one App per shard behind a routing access layer.
 
-The portal is a separate App. For a unified domain it reverse-proxies the entire `/sourcegraph/` prefix, preserving query strings, cookies and authorization. Keep the configured external origin fixed; never trust arbitrary forwarded hosts. The portal must not cache auth/API/MCP responses. Static assets may be cached independently.
+The portal is a separate App. For a unified domain it reverse-proxies the entire `/sourcegraph/` prefix, preserving query strings, cookies and authorization. Keep the configured external origin fixed; never trust arbitrary forwarded hosts. The portal must not cache auth/API/MCP responses. Static assets may be cached independently. The portal forwards the client address as a single `X-Forwarded-For` hop (from Fly's `Fly-Client-IP`); `SOURCEGRAPH_TRUSTED_PROXIES` (comma-separated CIDRs, `fdaa::/16` in `fly.toml`) tells Source Graph to trust it, so anonymous limits and the query error log see each client.
+
+The service answers `/robots.txt` and `/sourcegraph/robots.txt`: crawlers may read the landing pages, not code views, search results, repository pages or the APIs. A portal on the same domain should serve the same rules at its own `/robots.txt`.
 
 ```sh
 fly apps create context4ai-sourcegraph
