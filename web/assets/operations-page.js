@@ -41,6 +41,7 @@
     $('#health').innerHTML=health();
     $('#updated').textContent=t('更新于 ','updated ')+A.clock(data.sampled_at);
     const jobs=allJobs(), running=jobs?jobs.filter(j=>j.state==='running').length:0, queued=jobs?jobs.filter(j=>j.state==='queued').length:0;
+    $('#reader-prepare').textContent=readerLine(data,jobs,d);
     const p95=d.p95===null?'':(d.p95Overflow?' > ':' ≤ ')+d.p95+' ms';
     const figs=[
       ['f-req',d.requests.toLocaleString(),'',t('请求 · search、read 与 read_many','requests · search, read and read_many')],
@@ -68,6 +69,17 @@
     const inst=data.instance_id?' '+shortID(data.instance_id):'';
     $('#stats-scope').textContent=data.window_minutes?t('全部实例 · 所选时间段 · 每 30 秒刷新','All instances · selected window · refreshes every 30s'):t('仅本实例'+inst+'（共享统计不可用）· 重启后重新统计 · 每 30 秒刷新','This instance only'+inst+' (shared statistics unavailable) · resets on restart · refreshes every 30s');
     renderInstances();renderQueue();
+  }
+
+  // Reader content preparation: tasks in progress (from the repositories read
+  // for the queue) and requests and limits in the selected window
+  // (by_revision prepare_content/reader/<result>).
+  function readerLine(data,jobs,d){
+    const counts={};for(const b of data.buckets||[]){if(b.minute_unix<d.start||b.minute_unix>d.end)continue;for(const [k,m] of Object.entries(b.by_revision||{}))if(k.startsWith('prepare_content/reader/'))counts[k.slice(23)]=(counts[k.slice(23)]||0)+(m.requests||0);}
+    // failed counts tasks that ended in failure, already counted as accepted requests.
+    const total=['accepted','joined','ready','limited','rejected'].reduce((a,k)=>a+(counts[k]||0),0),active=jobs?jobs.filter(j=>j.origin==='reader'&&(j.state==='running'||j.state==='queued')).length:null;
+    if(!total&&!active)return '';
+    return t('普通读者准备：','Reader preparation: ')+(active===null?'':t(active+' 个进行中 · ',active+' in progress · '))+t('过去 '+windowOf(minutes)[1]+' '+total+' 次请求，'+(counts.limited||0)+' 次限流，'+(counts.failed||0)+' 次失败',total+' requests in the last '+windowOf(minutes)[2]+', '+(counts.limited||0)+' limited, '+(counts.failed||0)+' failed');
   }
 
   // Hover a minute to see its requests, failures and timings.
@@ -195,7 +207,8 @@
   }
   function mountFields(){
     document.querySelectorAll('#inst [data-field]').forEach(host=>{
-      const m=(cluster.members||[]).find(x=>x.id===host.dataset.field);if(!m)return;
+      // A single-host site has no coordination members: the row's instance holds everything.
+      const m=((cluster&&cluster.members)||[]).find(x=>x.id===host.dataset.field)||(singleHost?{id:host.dataset.field}:null);if(!m)return;
       const items=reposOf(m).map(r=>({key:r.name,bytes:bytesOf(r),health:indexHealth(r.name).state,html:(dots,pinned)=>repoBubble(r,m,dots,pinned)}));
       const scale=host.parentElement.querySelector('[data-scale]');
       RepoField.mount(host,items,{rows:16,focusKey:RepoField.Bubble.pinned(),onScale:u=>{if(scale)scale.textContent=t('· 1 点约 '+M.bytes(u)+'（平均），大仓库逐段压缩，至少 1 点','· 1 dot ≈ '+M.bytes(u)+' on average; large repositories compressed, at least 1 dot');},onPin:name=>{const b=document.querySelector('[data-copy-repo]');if(b)b.onclick=()=>A.copy(name,t('已复制仓库名','Repository name copied'));}});
@@ -281,7 +294,7 @@
     const more=$('#queue-more');if(more)more.onclick=()=>{queueShown+=QUEUE_PAGE;renderQueue();};
   }
   function jobRow(j){
-    const k=j.content_only?['下载内容','Download contents']:KIND[j.kind]||[j.kind,j.kind];
+    const k=j.content_only?(j.origin==='reader'?['下载内容 · 普通读者','Download contents · reader']:['下载内容','Download contents']):KIND[j.kind]||[j.kind,j.kind];
     return '<a href="/sourcegraph/repo?repo='+encodeURIComponent(j.repo)+'&tab=jobs" class="row-hover flex items-baseline gap-x-3 rounded-control px-3 py-3 text-[14px] sm:gap-x-6">'+
         '<span class="w-16 shrink-0 sm:w-24">'+A.status(j.state==='failed'&&API.isAccess(j.error)?'blocked':j.state)+'</span>'+
         '<span class="min-w-0 flex-1 truncate"><span class="font-mono text-[13.5px]">'+esc(j.repo)+'</span><span class="ml-2 text-muted">'+t(k[0],k[1])+'</span>'+(j.error?'<span class="text-muted/50"> · </span><span class="'+API.tone(j.error)+'">'+esc(API.jobError(j))+'</span>':'')+'</span>'+

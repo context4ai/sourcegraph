@@ -102,6 +102,8 @@
     var about = document.getElementById('connect-about'), ab = DEP.about;
     if (about) { if (ab && (ab.zh || ab.en)) both(about, esc(ab.zh || ab.en), esc(ab.en || ab.zh)); else about.remove(); }
     var list = document.getElementById('site-list');
+    // With one site there is no address to choose.
+    if (list && (DEP.sites || []).length < 2) { var section = document.getElementById('sites'); if (section) section.remove(); list = null; }
     if (list) list.innerHTML = (DEP.sites || []).map(function (s) {
       var u = new URL(s.url), sum = s.summary || {};
       return '<div class="flex items-baseline gap-4"><span class="w-16 shrink-0 font-mono text-[12px] text-muted">' + esc(s.label) + '</span><div class="min-w-0"><p class="break-all font-mono text-[14px]">' + esc(u.host + u.pathname.replace(/\/$/, '')) + '</p>' +

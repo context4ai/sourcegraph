@@ -132,7 +132,7 @@ type personalInput struct {
 
 type siteSettingsInput struct {
 	Action  string         `json:"action" jsonschema:"get or update (site administrators)."`
-	Section string         `json:"section,omitempty" jsonschema:"update: repository_defaults, access or code_source."`
+	Section string         `json:"section,omitempty" jsonschema:"update: repository_defaults, access, code_source or reader_prepare."`
 	Values  map[string]any `json:"values,omitempty" jsonschema:"update: the section's values to change; others keep their values."`
 }
 
@@ -228,7 +228,7 @@ func registerManagement(server *mcp.Server, api API) {
 		}
 		return map[string]any{"impact": preview, "saved": saved}, nil
 	})
-	addManaged(server, api, "repository_jobs", "List a repository's jobs, cancel one, retry (re-queue sync or index), or index an observed commit of a watched branch, as on its Jobs tab. Repository managers and administrators.", func(c apiCall, in jobsInput) (any, error) {
+	addManaged(server, api, "repository_jobs", "List a repository's jobs (with the preparation audit for managers), cancel one, retry (re-queue sync or index), or index an observed commit of a watched branch, as on its Jobs tab. Repository managers and administrators.", func(c apiCall, in jobsInput) (any, error) {
 		q := repoQuery(in.Repo)
 		switch in.Action {
 		case "list":
@@ -236,7 +236,12 @@ func registerManagement(server *mcp.Server, api API) {
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"jobs": row["jobs"], "job_failures": row["job_failures"], "sync_checks": row["sync_checks"]}, nil
+			out := map[string]any{"jobs": row["jobs"], "job_failures": row["job_failures"], "sync_checks": row["sync_checks"]}
+			if audit, ok := row["prepare_audit"]; ok {
+				// Preparation requests, for managers and administrators.
+				out["prepare_audit"] = audit
+			}
+			return out, nil
 		case "cancel":
 			return c.do("POST", "/api/admin/v1/repo/jobs/cancel", q, map[string]any{"job_id": in.JobID}, nil)
 		case "retry":
@@ -277,7 +282,7 @@ func registerManagement(server *mcp.Server, api API) {
 		}
 		return nil, fmt.Errorf("unknown action")
 	})
-	addManaged(server, api, "site_settings", "Site settings (administrators), as on the Settings page: repository_defaults, access (public_read, allow_user_repositories) and code_source.", func(c apiCall, in siteSettingsInput) (any, error) {
+	addManaged(server, api, "site_settings", "Site settings (administrators), as on the Settings page: repository_defaults, access (public_read, allow_user_repositories), code_source and reader_prepare (ordinary readers' content preparation: enabled, limits, share, retention days).", func(c apiCall, in siteSettingsInput) (any, error) {
 		all, err := c.do("GET", "/api/admin/settings", nil, nil, nil)
 		if err != nil || in.Action == "get" {
 			return all, err

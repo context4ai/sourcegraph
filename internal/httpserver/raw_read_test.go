@@ -36,7 +36,7 @@ func TestCapabilitiesDeclareRemoteReadOperations(t *testing.T) {
 func TestRawResponses(t *testing.T) {
 	w := httptest.NewRecorder()
 	writeRawFile(w, gitstore.RawFile{Path: "a", Commit: strings.Repeat("c", 40), BlobOID: strings.Repeat("b", 40), Kind: "symlink", Data: []byte("target\x00\xff")})
-	if w.Header().Get("Content-Type") != "application/octet-stream" || w.Header().Get("X-Sourcegraph-Kind") != "symlink" || w.Header().Get("X-Sourcegraph-Blob-OID") != strings.Repeat("b", 40) || w.Header().Get("X-Sourcegraph-Commit") != strings.Repeat("c", 40) || w.Body.String() != "target\x00\xff" || w.Header().Get("Content-Length") != "8" {
+	if w.Header().Get("Content-Type") != "application/octet-stream" || w.Header().Get("X-Sourcegraph-Kind") != "symlink" || w.Header().Get("X-Sourcegraph-Blob-OID") != strings.Repeat("b", 40) || w.Header().Get("X-Sourcegraph-Commit") != strings.Repeat("c", 40) || w.Body.String() != "target\x00\xff" || w.Header().Get("Content-Length") != "8" || w.Header().Get("X-Sourcegraph-Content-Type") != "application/octet-stream" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("raw file: %v %q", w.Header(), w.Body.String())
 	}
 	w = httptest.NewRecorder()
@@ -45,7 +45,7 @@ func TestRawResponses(t *testing.T) {
 		{RawFile: gitstore.RawFile{Path: "y"}, Err: &contract.Error{Code: "FILE_NOT_FOUND", Message: "m"}},
 		{RawFile: gitstore.RawFile{Path: "z", Kind: "file", BlobOID: "o2", Data: []byte{}}},
 	})
-	if w.Header().Get("Content-Type") != RawFramesContentType {
+	if w.Header().Get("Content-Type") != RawFramesContentType || w.Header().Get("X-Sourcegraph-Content-Type") != RawFramesContentType || w.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatal(w.Header())
 	}
 	r := bufio.NewReader(w.Body)

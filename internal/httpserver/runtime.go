@@ -45,6 +45,8 @@ func RuntimeWithBootstrap(c config.Config, log *slog.Logger, s *service.Service,
 func runtime(c config.Config, log *slog.Logger, s *service.Service, token string, settings *sitesettings.Service, bootstrap *sso.Bootstrap, auth ...*sso.Handler) http.Handler {
 	if s != nil {
 		syncSummary = s.SyncSummary
+		readerSnapshots = s.ReaderSnapshotSummary
+		prepareAudit = s.PrepareAuditOf
 		// Messages to callers who cannot see a repository name its managers.
 		s.ManagerNames = func(ctx context.Context, ids []string) []string {
 			var h *sso.Handler
@@ -67,36 +69,48 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 	mcpHandler := mcpserver.New(s)
 	// Discovery routing hides prepare from tokens that cannot use it; this guard
 	// still checks each call's repository and bounds the rate per token.
-	personalMCP := mcpserver.NewWithPrepareAuthorization(s, func(ctx context.Context, repo string) (context.Context, error) {
+	personalMCP := mcpserver.NewWithPrepareAuthorization(s, func(ctx context.Context, repo string, contentOnly bool) (context.Context, error) {
 		ctx, err := recheck(ctx)
 		if err != nil {
 			return ctx, err
 		}
-		if err := s.AuthorizePrepare(ctx, repo); err != nil {
+		access, err := s.PrepareAccess(ctx, repo, contentOnly)
+		if err != nil {
 			return ctx, err
+		}
+		if access == service.PrepareReader {
+			// Readers have their own limits; this only bounds bursts.
+			return mcpserver.WithPrepareAccess(ctx, access), limits.readerBurst(ctx)
 		}
 		if !limits.allow(identity.Actor(ctx), "prepare", 10, 60) {
 			return ctx, contract.Fail("RATE_LIMITED", "Retry preparation after one minute.", 429)
 		}
-		return ctx, nil
+		return mcpserver.WithPrepareAccess(ctx, access), nil
 	})
 	preparers := &preparerCache{}
 	readOnlyMCP := mcpserver.NewReadOnly(s)
+	// Without a token, prepare is listed only to say how to sign in.
+	anonymousMCP := mcpserver.NewSignInToPrepare(s)
 	// Authenticated MCP callers also get the management tools, which call
 	// this site's own API (self) with the caller's Authorization header.
 	var self http.Handler
-	managedMCP := mcpserver.NewManaged(s, func(ctx context.Context, repo string) (context.Context, error) {
+	managedMCP := mcpserver.NewManaged(s, func(ctx context.Context, repo string, contentOnly bool) (context.Context, error) {
 		ctx, err := recheck(ctx)
 		if err != nil {
 			return ctx, err
 		}
-		if err := s.AuthorizePrepare(ctx, repo); err != nil {
+		access, err := s.PrepareAccess(ctx, repo, contentOnly)
+		if err != nil {
 			return ctx, err
+		}
+		if access == service.PrepareReader {
+			// Readers have their own limits; this only bounds bursts.
+			return mcpserver.WithPrepareAccess(ctx, access), limits.readerBurst(ctx)
 		}
 		if !identity.IsAdmin(ctx) && !limits.allow(identity.Actor(ctx), "prepare", 10, 60) {
 			return ctx, contract.Fail("RATE_LIMITED", "Retry preparation after one minute.", 429)
 		}
-		return ctx, nil
+		return mcpserver.WithPrepareAccess(ctx, access), nil
 	}, func(ctx context.Context, auth, method, path string, query url.Values, body any, headers map[string]string) (int, []byte) {
 		if c.ReadOnly && method != "GET" {
 			// The freeze wraps the site outside this handler; apply it here too.
@@ -359,8 +373,10 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			r.Body = http.MaxBytesReader(w, r.Body, c.MaxBodyBytes)
 			if personal && r.URL.Query().Get("tools") != "read" {
 				managedMCP.ServeHTTP(w, r)
-			} else if personal && preparers.allowed(r.Context(), s) {
+			} else if personal && (readerPrepareOn(s) || preparers.allowed(r.Context(), s)) {
 				personalMCP.ServeHTTP(w, r)
+			} else if anonymous && readerPrepareOn(s) {
+				anonymousMCP.ServeHTTP(w, r)
 			} else if anonymous || personal {
 				readOnlyMCP.ServeHTTP(w, r)
 			} else {
@@ -454,7 +470,12 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			}
 		case Prefix + "/v1/capabilities":
 			if method("GET") {
-				result = map[string]any{"Protocol": "zoekt-single-repo-v1", "Operations": []string{"search", "read", "list", "diff", "resolve", "refs", "availability", "commits", "prepare", "diff-metadata", "blob", "blobs", "scope-availability", "directories", "prepare-content"}, "Authentication": "access-policy", "SearchProfile": "text-no-ctags", "SymbolSearch": false, "ChunkMatches": false}
+				operations := []string{"search", "read", "list", "diff", "resolve", "refs", "availability", "commits", "prepare", "diff-metadata", "blob", "blobs", "scope-availability", "directories", "prepare-content"}
+				if readerPrepareOn(s) {
+					// Ordinary readers may prepare content (reader_prepare setting).
+					operations = append(operations, "prepare-content-reader")
+				}
+				result = map[string]any{"Protocol": "zoekt-single-repo-v1", "Operations": operations, "Authentication": "access-policy", "SearchProfile": "text-no-ctags", "SymbolSearch": false, "ChunkMatches": false}
 			}
 		case Prefix + "/v1/tags":
 			if method("GET") {
@@ -585,10 +606,18 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 					Commit string `json:"commit"`
 				}
 				if decode(&q) {
+					access := service.PrepareManager
 					if anonymous {
 						err = limits.authorizePrepare(r, c)
+					} else {
+						access, err = s.PrepareAccess(r.Context(), repo, q.Kind == "content")
 					}
-					if err == nil {
+					if err == nil && access == service.PrepareReader {
+						err = limits.readerBurst(r.Context())
+					}
+					if err == nil && access == service.PrepareReader {
+						result, err = s.ReaderPrepareContent(r.Context(), repo, q.Commit, q.Group, ":content", r.Header.Get("Idempotency-Key"))
+					} else if err == nil {
 						result, err = s.QueueSelection(r.Context(), repo, q.Kind, q.Commit, q.Group, r.Header.Get("Idempotency-Key"))
 					}
 					status = 202
@@ -774,6 +803,8 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 					writeJSON(w, status, accessHelp)
 				} else if existsCreator != nil {
 					writeJSON(w, status, registrationConflict{ErrorResponse: contract.ErrorResponse{Error: ce.Message, Meta: contract.Meta{Protocol: "zoekt-single-repo-v1", RequestID: id, Status: "error", Code: ce.Code}}, Creator: existsCreator})
+				} else if ce.Detail != nil {
+					writeJSON(w, status, contract.ErrorResponse{Error: ce.Message, Meta: contract.Meta{Protocol: "zoekt-single-repo-v1", RequestID: id, Status: "error", Code: ce.Code, Retryable: ce.Retryable || status == 503}, Detail: ce.Detail})
 				} else {
 					writeError(w, id, status, ce.Code, ce.Message)
 				}

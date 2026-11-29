@@ -56,7 +56,10 @@ func authorizeDelegated(ctx context.Context, r *http.Request, s *service.Service
 		return nil
 	}
 	if r.URL.Path == Prefix+"/api/admin/v1/repo/prepare" {
-		return s.AuthorizePrepare(ctx, repo)
+		// Ordinary readers may reach the route for kind=content (the
+		// handler checks the kind); everyone else needs AuthorizePrepare.
+		_, err := s.PrepareAccess(ctx, repo, true)
+		return err
 	}
 	user := identity.UserID(ctx)
 	if registrationRoute(r) {
@@ -133,16 +136,57 @@ type repositoryView struct {
 	Warnings []service.Warning `json:"warnings,omitempty"`
 	// Sync: how the repository is kept up to date (signed-in callers).
 	Sync *service.SyncSummary `json:"sync,omitempty"`
+	// ReaderSnapshots: versions ordinary readers prepared, their share and
+	// latest release.
+	ReaderSnapshots *service.ReaderSnapshots `json:"reader_snapshots,omitempty"`
+	// PrepareAudit and Requesters (people by user ID, for jobs' requested_by
+	// and the audit) are shown to managers and administrators.
+	PrepareAudit []control.PrepareAudit `json:"prepare_audit,omitempty"`
+	Requesters   map[string]sso.Person  `json:"requesters,omitempty"`
 }
 
-// syncSummary is set by the runtime from the service.
-var syncSummary func(context.Context, control.Repository) service.SyncSummary
+// syncSummary, readerSnapshots and prepareAudit are set by the runtime from
+// the service.
+var (
+	syncSummary     func(context.Context, control.Repository) service.SyncSummary
+	readerSnapshots func(control.Repository) service.ReaderSnapshots
+	prepareAudit    func(context.Context, string) []control.PrepareAudit
+)
 
 func viewRepository(ctx context.Context, row control.Repository, auth *sso.Handler) repositoryView {
 	user := identity.UserID(ctx)
 	view := repositoryView{Repository: row, CanManage: identity.IsAdmin(ctx) || row.IsManager(user)}
+	if readerSnapshots != nil {
+		summary := readerSnapshots(row)
+		view.ReaderSnapshots = &summary
+	}
+	if view.CanManage && prepareAudit != nil {
+		view.PrepareAudit = prepareAudit(ctx, row.Name)
+	}
 	if auth == nil || (user == "" && !identity.IsAdmin(ctx)) {
 		return view
+	}
+	if view.CanManage {
+		var ids []string
+		seen := map[string]bool{}
+		note := func(actor string) {
+			if id := identity.ActorUserID(actor); id != "" && !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+		for _, j := range row.Jobs {
+			note(j.RequestedBy)
+		}
+		for _, a := range view.PrepareAudit {
+			note(a.Actor)
+		}
+		if len(ids) > 0 {
+			view.Requesters = map[string]sso.Person{}
+			for i, p := range auth.People(ctx, ids) {
+				view.Requesters[ids[i]] = p
+			}
+		}
 	}
 	if syncSummary != nil {
 		summary := syncSummary(ctx, row)
@@ -190,3 +234,6 @@ func viewCatalog(ctx context.Context, rows []service.Summary, auth *sso.Handler)
 	}
 	return out
 }
+
+// readerPrepareOn reports whether ordinary readers may prepare content.
+func readerPrepareOn(s *service.Service) bool { return s != nil && s.ReaderPrepare().Enabled }

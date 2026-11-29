@@ -103,6 +103,12 @@ type Service struct {
 	clusterStatus func() any
 	workCancels   map[string][]context.CancelFunc
 	interrupted   map[string]bool
+	// readerPrepare reads the reader preparation setting; readerLimit counts
+	// each user's reader tasks; Serving reports how many instances share the
+	// traffic (nil: one).
+	readerPrepare func() contract.ReaderPrepare
+	readerLimit   readerRate
+	Serving       func() int
 }
 
 // Options select how the service shares its data root.
@@ -449,6 +455,13 @@ func (s *Service) Repo(ctx context.Context, name string) (control.Repository, er
 	r, e := s.DB.Get(ctx, name)
 	if e == nil && !visible(ctx, r) {
 		return control.Repository{}, s.hidden(ctx, r)
+	}
+	if e == nil && !identity.IsAdmin(ctx) && !r.IsManager(identity.UserID(ctx)) {
+		// Who requested a task is shown to managers and administrators only.
+		r.Jobs = append([]control.Job(nil), r.Jobs...)
+		for i := range r.Jobs {
+			r.Jobs[i].RequestedBy = ""
+		}
 	}
 	return projectRepository(s.markStorage(r)), e
 }

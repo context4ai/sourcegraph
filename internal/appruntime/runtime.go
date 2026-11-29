@@ -9,6 +9,7 @@ import (
 
 	"github.com/context4ai/sourcegraph/internal/asynclog"
 	"github.com/context4ai/sourcegraph/internal/codesources"
+	"github.com/context4ai/sourcegraph/internal/contract"
 )
 
 type Backend interface {
@@ -49,6 +50,13 @@ func Start(parent context.Context, backend Backend, settings Settings, logger *s
 	if source, ok := settings.(interface{ StorageCapacity() (uint64, bool) }); ok {
 		if target, ok := backend.(interface{ UseStorageCapacity(func() (uint64, bool)) }); ok {
 			target.UseStorageCapacity(source.StorageCapacity)
+		}
+	}
+	if source, ok := settings.(interface{ ReaderPrepare() contract.ReaderPrepare }); ok {
+		if target, ok := backend.(interface {
+			UseReaderPrepare(func() contract.ReaderPrepare)
+		}); ok {
+			target.UseReaderPrepare(source.ReaderPrepare)
 		}
 	}
 	if source, ok := settings.(interface{ GitTimeoutMinutes() int }); ok {

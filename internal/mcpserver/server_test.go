@@ -103,7 +103,7 @@ func TestSearchTextBudget(t *testing.T) {
 
 func TestPrepareStillChecksAuthorization(t *testing.T) {
 	calls := 0
-	session, ctx := connectTest(t, NewWithPrepareAuthorization(nil, func(ctx context.Context, repo string) (context.Context, error) {
+	session, ctx := connectTest(t, NewWithPrepareAuthorization(nil, func(ctx context.Context, repo string, _ bool) (context.Context, error) {
 		if repo != "org/repo" {
 			t.Errorf("guard saw repository %q", repo)
 		}

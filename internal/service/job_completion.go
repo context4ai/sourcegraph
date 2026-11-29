@@ -73,7 +73,8 @@ func logJobCompletion(repo string, job control.Job) {
 	slog.Log(context.Background(), level, "repository_task_completed", "repo", repo, "job_id", job.ID,
 		"kind", job.Kind, "group", job.Group, "commit", job.Commit,
 		"state", job.State, "code", job.Error, "cause", cause, "attempt", job.Attempt,
-		"duration_seconds", job.DurationSeconds, "peak_memory_bytes", job.PeakMemoryBytes)
+		"duration_seconds", job.DurationSeconds, "peak_memory_bytes", job.PeakMemoryBytes,
+		"content_only", job.ContentOnly, "origin", job.Origin)
 }
 
 // logIndexStart records whether an index job builds a commit that is still a

@@ -598,9 +598,21 @@ func (s *Service) trimIndexTiers(ctx context.Context, name string) error {
 // then brings usage back under the storage budget and collects what left retention. Failures are left to the
 // background collection round; the published index stays valid.
 func (s *Service) applyRetention(ctx context.Context, name string) {
+	s.retain(ctx, name, true)
+}
+
+// applyRetentionOnly is applyRetention without the storage budget step: a
+// reader task never frees room by dropping indexes or ordinary versions.
+func (s *Service) applyRetentionOnly(ctx context.Context, name string) {
+	s.retain(ctx, name, false)
+}
+
+func (s *Service) retain(ctx context.Context, name string, budget bool) {
+	readerDays := s.ReaderPrepare().RetentionDays
 	s.mu.Lock()
 	_, err := s.mutateReleasing(ctx, name, func(v *control.Repository) error {
 		now := time.Now().UTC()
+		expired := 0
 		for _, group := range v.WorkGroups() {
 			state := v.Scope(group)
 			if len(state.Versions) == 0 {
@@ -608,14 +620,17 @@ func (s *Service) applyRetention(ctx context.Context, name string) {
 			}
 			// Versions leaving by retention are collected by the next daily
 			// Git rewrite (the marker still lists them); no rewrite is forced.
-			state.Versions = retainedSnapshots(*v, state.Versions, state.Heads, now)
+			kept := retainedSnapshots(*v, state.Versions, state.Heads, now, readerDays)
+			expired += readerVersions(state.Versions) - readerVersions(kept)
+			state.Versions = kept
 			v.SetScope(group, state)
 		}
+		v.NoteReaderEviction(expired, "expired", now)
 		noteReadyHeads(v)
 		return nil
 	})
 	s.mu.Unlock()
-	if err == nil {
+	if err == nil && budget {
 		err = s.ensureRepositoryBudget(ctx, name, 0)
 	}
 	if err == nil {
@@ -627,6 +642,16 @@ func (s *Service) applyRetention(ctx context.Context, name string) {
 	if err != nil {
 		slog.Warn("retention_after_prepare", "repo", name, "error", errorCode(err))
 	}
+}
+
+func readerVersions(versions []control.Version) int {
+	n := 0
+	for _, v := range versions {
+		if v.IsReader() {
+			n++
+		}
+	}
+	return n
 }
 
 // gitReclaimPending reports whether a committed eviction or retention change

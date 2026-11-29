@@ -8,6 +8,7 @@ import (
 
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/control"
+	"github.com/context4ai/sourcegraph/internal/gitstore"
 	"github.com/context4ai/sourcegraph/internal/identity"
 )
 
@@ -41,7 +42,9 @@ func (s *Service) prepareRequest(ctx context.Context, name, revision, group, key
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var job control.Job
+	var results []string
 	_, err = control.Mutate(ctx, s.DB, name, func(r *control.Repository) error {
+		results = nil
 		if group != "" {
 			if _, ok := r.GroupPaths(group); !ok {
 				return contract.Fail("UNKNOWN_PATH_GROUP", "Choose a registered group.", 404)
@@ -51,13 +54,22 @@ func (s *Service) prepareRequest(ctx context.Context, name, revision, group, key
 			return e
 		}
 		var e error
+		now := time.Now().UTC()
+		mode := "full"
 		if contentOnly {
-			job, e = r.QueueContentRequested(revision, group, k, digest([]string{revision, group, "content"}), identity.Actor(ctx), time.Now().UTC())
+			mode = "content"
+			job, e = r.QueueContentRequested(revision, group, k, digest([]string{revision, group, "content"}), identity.Actor(ctx), now)
 		} else {
-			job, e = r.QueueRequested("prepare", revision, group, k, digest([]string{revision, group}), identity.Actor(ctx), time.Now().UTC())
+			job, e = r.QueueRequested("prepare", revision, group, k, digest([]string{revision, group}), identity.Actor(ctx), now)
+		}
+		if e == nil {
+			results = append(results, noteManagerPrepare(r, identity.Actor(ctx), mode, group, revision, job, now))
 		}
 		return e
 	})
+	if err == nil && contentOnly {
+		s.observeManagerContent(results)
+	}
 	return job, err
 }
 
@@ -114,6 +126,20 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 	if target == "" && prepareSHA.MatchString(j.RequestedRevision) {
 		target = j.RequestedRevision
 	}
+	reader := j.Origin == control.OriginReader
+	if reader {
+		// A reader task never makes room by dropping indexes or ordinary
+		// versions: only reader versions go, and a nearly full repository
+		// refuses (REPOSITORY_STORAGE_BUSY).
+		if err := s.readerBudget(ctx, r.Name); err != nil {
+			return err
+		}
+		var err error
+		if r, err = s.DB.Get(ctx, r.Name); err != nil {
+			return err
+		}
+		r.GitTimeoutMinutes = timeout
+	}
 	observed := target != "" && !s.markStorage(r).StorageMissing
 	for _, group := range groups {
 		_, ok := r.ScopedVersion(group, target)
@@ -121,8 +147,10 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 	}
 	if !observed && prepareSHA.MatchString(target) {
 		// Safe point before Git grows the repository: release old snapshots first.
-		if err := s.ensureRepositoryBudget(ctx, r.Name, 0); err != nil {
-			return err
+		if !reader {
+			if err := s.ensureRepositoryBudget(ctx, r.Name, 0); err != nil {
+				return err
+			}
 		}
 		for _, group := range groups {
 			git, _, err := s.groupGit(ctx, r, group)
@@ -136,10 +164,16 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 				return git.Fetch(ctx, r.Name, o)
 			})
 			if err != nil {
+				if reader && failsReaderFetch(err) {
+					s.noteFetchFailure(ctx, r.Name, target, err)
+				}
 				return err
 			}
 			commit, err := git.Snapshot(ctx, r.Name, target)
 			if err != nil {
+				if reader && failsReaderFetch(err) {
+					s.noteFetchFailure(ctx, r.Name, target, err)
+				}
 				return err
 			}
 			// Making room may revoke the oldest snapshot, so hold the query lock.
@@ -155,7 +189,21 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 					v.ReadyHeads = nil
 				}
 				state := v.Scope(group)
-				if _, ok := v.ScopedVersion(group, target); !ok {
+				if _, ok := v.ScopedVersion(group, target); !ok && reader {
+					// A reader version takes room only from older reader versions.
+					drop, wait, ok := readerRoom(*v, group, s.ReaderPrepare().Snapshots, s.now())
+					if !ok {
+						return readerFull(wait)
+					}
+					kept := state.Versions[:0:0]
+					for _, version := range state.Versions {
+						if !(version.IsReader() && drop[version.Commit]) {
+							kept = append(kept, version)
+						}
+					}
+					state.Versions = append(kept, control.Version{Commit: target, Time: commit.CommitterTime, ObservedAt: time.Now().UTC(), PreparedBy: control.PreparedByReader, ReaderAt: s.now()})
+					v.NoteReaderEviction(len(drop), "quota", s.now())
+				} else if !ok {
 					trimmed, room := trimSnapshots(state.Versions, indexProtected(*v, s.now()), snapshotLimit-1)
 					if !room {
 						return contract.Fail("SNAPSHOT_LIMIT", "Protected snapshots (branch heads, pinned snapshots and active jobs) fill this path group; remove pins you no longer need.", 409)
@@ -218,6 +266,12 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 		if j.ContentOnly {
 			owned.Stage = "downloading"
 		}
+		if reader {
+			touchReaderVersions(v, groups, target, s.now())
+		} else {
+			// A manager prepared the commit: its reader versions become ordinary.
+			clearReaderMark(v, groups, target)
+		}
 		return nil
 	})
 	if err != nil {
@@ -238,7 +292,15 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 				if _, ok := current.ScopedVersion(group, target); !ok {
 					return contract.Fail("REVISION_NOT_ELIGIBLE", "Commit is outside the current path group policy.", 404)
 				}
-				git, paths, err := s.groupGitWithBudget(ctx, r, group, 0)
+				var git *gitstore.Store
+				var paths []string
+				var err error
+				if reader {
+					// readerBudget already ran; a reader never calls ensureRepositoryBudget.
+					git, paths, err = s.groupGit(ctx, r, group)
+				} else {
+					git, paths, err = s.groupGitWithBudget(ctx, r, group, 0)
+				}
 				if err != nil {
 					return err
 				}
@@ -253,6 +315,10 @@ func (s *Service) prepareRevision(ctx context.Context, r control.Repository, j c
 				return err
 			}
 		}
+	}
+	if reader {
+		s.applyRetentionOnly(ctx, r.Name)
+		return nil
 	}
 	s.applyRetention(ctx, r.Name)
 	return nil

@@ -91,7 +91,7 @@ type prepareInput struct {
 	Revision string `json:"revision,omitempty" jsonschema:"Omit to synchronize and index the default branch; alternatively specify a monitored branch or a full 40-character lowercase SHA within retention. Work is asynchronous; poll availability and reuse the job commit once resolved."`
 	Key      string `json:"idempotency_key" jsonschema:"Stable operation key, 8-128 bytes, no CR/LF/NUL. Reuse for retries; a terminal job needs a new logical operation key to retry work."`
 	// ContentOnly prepares without building the index.
-	ContentOnly bool `json:"content_only,omitempty" jsonschema:"Only make the revision readable (fetch it; download path-group contents) without building its index: read, read_many, list and diff work, search scans files. Not pinned; retention releases it like other snapshots."`
+	ContentOnly bool `json:"content_only,omitempty" jsonschema:"Only make the revision readable (fetch it; download path-group contents) without building its index: read, read_many, list and diff work, search scans files. Not pinned; retention releases it like other snapshots. Ordinary readers (not managers) may prepare only this way, with a full SHA."`
 }
 
 // Infer required fields from non-omitempty tags, then add discoverable bounds.

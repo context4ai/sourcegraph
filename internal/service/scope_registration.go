@@ -123,6 +123,7 @@ func (s *Service) queueGroups(ctx context.Context, name, kind, commit, group, ke
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var jobs []control.Job
+	var results []string
 	_, err = control.Mutate(ctx, s.DB, name, func(r *control.Repository) error {
 		groups := []string{group}
 		if group == "" && r.EffectiveIndexMode() == control.IndexModeMonorepo {
@@ -131,7 +132,7 @@ func (s *Service) queueGroups(ctx context.Context, name, kind, commit, group, ke
 			}
 			groups = r.WorkGroups()
 		}
-		jobs = nil                   // CAS retries rebuild the response from the accepted state.
+		jobs, results = nil, nil     // CAS retries rebuild the response from the accepted state.
 		queuedAt := time.Now().UTC() // one request queues all groups at the same instant
 		for _, g := range groups {
 			if _, ok := r.GroupPaths(g); !ok {
@@ -160,9 +161,19 @@ func (s *Service) queueGroups(ctx context.Context, name, kind, commit, group, ke
 			if e != nil {
 				return e
 			}
+			if kind != "sync" {
+				mode := "full"
+				if kind == "content" {
+					mode = "content"
+				}
+				results = append(results, noteManagerPrepare(r, identity.Actor(ctx), mode, g, commit, j, queuedAt))
+			}
 			jobs = append(jobs, j)
 		}
 		return nil
 	})
+	if err == nil && kind == "content" {
+		s.observeManagerContent(results)
+	}
 	return jobs, err
 }

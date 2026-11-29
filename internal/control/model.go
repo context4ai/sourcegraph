@@ -67,7 +67,20 @@ type Version struct {
 	// Branch is the branch a request named when it resolved to this version
 	// (empty for an exact commit). Never stored.
 	Branch string `json:"-" bson:"-"`
+	// PreparedBy is PreparedByReader for a version an ordinary reader's
+	// content preparation added: it has its own quota and retention, and the
+	// mark is removed once synchronization observes the commit or a manager
+	// prepares it. ReaderAt is the last reader request that prepared or
+	// reused it.
+	PreparedBy string    `json:"prepared_by,omitempty" bson:"prepared_by,omitempty"`
+	ReaderAt   time.Time `json:"-" bson:"reader_at,omitempty"`
 }
+
+// PreparedByReader marks a version added by a reader's content preparation.
+const PreparedByReader = "reader"
+
+// IsReader reports whether v is a reader-prepared version.
+func (v Version) IsReader() bool { return v.PreparedBy == PreparedByReader }
 
 const (
 	SourceManual    = "manual"
@@ -150,7 +163,12 @@ type Job struct {
 	Commit                   string    `json:"commit,omitempty" bson:"commit"`
 	// ContentOnly: a prepare job that makes the commit readable (fetched,
 	// path-group contents downloaded) without building its index.
-	ContentOnly bool      `json:"content_only,omitempty" bson:"content_only,omitempty"`
+	ContentOnly bool `json:"content_only,omitempty" bson:"content_only,omitempty"`
+	// RequestedBy is the actor that queued manual work (a user and token ID,
+	// never a token value). Origin is OriginReader for an ordinary reader's
+	// content preparation.
+	RequestedBy string    `json:"requested_by,omitempty" bson:"requested_by,omitempty"`
+	Origin      string    `json:"origin,omitempty" bson:"origin,omitempty"`
 	State       string    `json:"state" bson:"state"`
 	Stage       string    `json:"stage" bson:"stage"`
 	Error       string    `json:"error,omitempty" bson:"error"`
@@ -277,6 +295,15 @@ type Repository struct {
 	Audit          []Audit           `json:"-" bson:"audit"`
 	Updated        time.Time         `json:"updated_at" bson:"updated_at"`
 	ObservedAt     time.Time         `json:"observed_at" bson:"observed_at"`
+	// ReaderRequests are when reader preparations queued new tasks within the
+	// last hour (the repository's reader rate).
+	ReaderRequests []time.Time `json:"-" bson:"reader_requests,omitempty"`
+	// FetchFailures remembers commits a reader task could not fetch, for an hour.
+	FetchFailures []FetchFailure `json:"-" bson:"fetch_failures,omitempty"`
+	// PrepareAudit records preparation requests (see PrepareAudit).
+	PrepareAudit []PrepareAudit `json:"-" bson:"prepare_audit,omitempty"`
+	// ReaderEviction is the latest release of reader-prepared versions.
+	ReaderEviction *ReaderEviction `json:"-" bson:"reader_eviction,omitempty"`
 }
 
 // MaxManagers bounds the per-repository manager list stored in one document.
@@ -448,7 +475,9 @@ func (r *Repository) queueNew(kind, commit, group, key, digest, actor, source st
 	}
 	for i := range r.Jobs {
 		j := &r.Jobs[i]
-		if j.Group == group && j.Kind == kind && (!j.ContentOnly || contentOnly) && ((kind == "prepare" && j.RequestedRevision == commit) || (kind != "prepare" && j.Commit == commit)) && (j.State == "queued" || (joinRunning && j.State == "running")) {
+		// A manager's request never joins a reader task, which has the reader
+		// limits and retention; readers may join managers' work.
+		if j.Group == group && j.Kind == kind && j.Origin != OriginReader && (!j.ContentOnly || contentOnly) && ((kind == "prepare" && j.RequestedRevision == commit) || (kind != "prepare" && j.Commit == commit)) && (j.State == "queued" || (joinRunning && j.State == "running")) {
 			// Joining live work never adds queue pressure or blocks other callers.
 			j.promoteQueuedManual(source, now)
 			if source != SourceAutomatic {
@@ -478,6 +507,9 @@ func (r *Repository) queueNew(kind, commit, group, key, digest, actor, source st
 		return Job{}, contract.Fail("QUEUE_FULL", "Repository preparation queue is full.", 503)
 	}
 	j := Job{Group: group, LastIndexDurationSeconds: r.Scope(group).LastIndexDurationSeconds, LastIndexedAt: r.Scope(group).LastIndexedAt, IndexTimingNote: IndexTimingNote(r.Scope(group)), PolicyRevision: r.PolicyRevision, Source: source, ID: NewID(), Kind: kind, Commit: commit, State: "queued", Stage: "queued", Created: now, Updated: now}
+	if source != SourceAutomatic {
+		j.RequestedBy = actor
+	}
 	if kind == "prepare" {
 		j.RequestedRevision = commit
 		j.Commit = ""

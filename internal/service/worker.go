@@ -142,7 +142,7 @@ func (s *Service) runNext(ctx context.Context, name, source string, prepare prep
 		}
 		exhausted := false
 		for _, pending := range r.Jobs {
-			if pending.EffectiveSource() == source && pending.Attempt >= 3 && (pending.State == "queued" || (pending.State == "running" && !s.now().Before(pending.LeaseUntil))) {
+			if pending.EffectiveSource() == source && pending.Attempt >= pending.MaxAttempts() && (pending.State == "queued" || (pending.State == "running" && !s.now().Before(pending.LeaseUntil))) {
 				exhausted = true
 			}
 		}
@@ -195,6 +195,7 @@ func (s *Service) prepare(ctx context.Context, r control.Repository, j control.J
 		if err := s.build(ctx, r, j); err != nil {
 			return err
 		}
+		s.clearReaderVersion(ctx, r.Name, j.Group, j.Commit)
 		// A build may end above budget (only 120% is enforced while it runs).
 		s.applyRetention(ctx, r.Name)
 		return nil
@@ -316,6 +317,13 @@ func (s *Service) executeClaimed(parent context.Context, name string, j control.
 		logJobWriteFailure(name, j.ID, finishErr)
 	} else {
 		logJobCompletion(name, completed)
+		if completed.ContentOnly && completed.State == "failed" {
+			origin := PrepareManager
+			if completed.Origin == control.OriginReader {
+				origin = PrepareReader
+			}
+			s.metrics.ObserveCount("prepare_content", origin+"/failed")
+		}
 	}
 	if code == "" && finishErr == nil {
 		s.wakeDiskUsage()
@@ -381,8 +389,10 @@ func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job)
 		}
 		heads[b] = v.SHA
 		found := false
-		for _, old := range versions {
-			if old.Commit == v.SHA {
+		for i := range versions {
+			if versions[i].Commit == v.SHA {
+				// Observed by synchronization: a reader version becomes ordinary.
+				versions[i].PreparedBy, versions[i].ReaderAt = "", time.Time{}
 				found = true
 				break
 			}
@@ -431,7 +441,20 @@ func (s *Service) sync(ctx context.Context, r control.Repository, j control.Job)
 			v.SnapshotStorage = true
 		}
 		previous := state.Versions
-		state.Versions = retainedSnapshots(*v, versions, heads, time.Now().UTC())
+		// A reader request may have renewed a reader version while Git
+		// fetched: keep the newer ReaderAt of the stored record.
+		renewed := map[string]time.Time{}
+		for _, old := range previous {
+			if old.IsReader() {
+				renewed[old.Commit] = old.ReaderAt
+			}
+		}
+		for i := range versions {
+			if at, ok := renewed[versions[i].Commit]; ok && versions[i].IsReader() && at.After(versions[i].ReaderAt) {
+				versions[i].ReaderAt = at
+			}
+		}
+		state.Versions = retainedSnapshots(*v, versions, heads, time.Now().UTC(), s.ReaderPrepare().RetentionDays)
 		protected := indexProtected(*v, time.Now().UTC())
 		for _, sha := range heads {
 			protected[sha] = true
@@ -676,6 +699,19 @@ func (s *Service) markContentReady(ctx context.Context, name string, j control.J
 		return errors.New("commit no longer eligible")
 	})
 	return e
+}
+
+// clearReaderVersion makes group's version of commit ordinary after a
+// manager's index job built it.
+func (s *Service) clearReaderVersion(ctx context.Context, name, group, commit string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := control.Mutate(ctx, s.DB, name, func(v *control.Repository) error {
+		clearReaderMark(v, []string{group}, commit)
+		return nil
+	}); err != nil {
+		slog.Warn("reader_mark_not_cleared", "repo", name, "commit", commit, "error", errorCode(err))
+	}
 }
 
 func (s *Service) groupGit(ctx context.Context, r control.Repository, group string) (*gitstore.Store, []string, error) {
