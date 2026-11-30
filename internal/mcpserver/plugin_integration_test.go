@@ -59,7 +59,7 @@ func TestExternalPluginContentOnlyHTTP(t *testing.T) {
 	}
 	git("", "init", "--bare")
 	files := map[string]string{
-		"long.txt":                          strings.Repeat("bounded-line\n", 600),
+		"long.txt":                          strings.Repeat("bounded-line\n", 2100),
 		"context-evidence.sourcegraph.wasm": string(wasm),
 		"knowledge/example.md":              "<!-- context:section id=\"example\" -->\nUnique body evidence\n<!-- /context:section -->\n",
 		"knowledge/structure.yaml":          "schema_version: context.approved-structure.v1\narticles:\n  - path: example.md\n    sections:\n      - id: example\n        references:\n          - source_ref: repo:org/source\n            locator:\n              path: example.go\n              start_line: 2\n              end_line: 4\n",
@@ -116,16 +116,27 @@ func TestExternalPluginContentOnlyHTTP(t *testing.T) {
 			t.Fatal("missing failed item")
 		}
 	}
-	for _, bounds := range []map[string]any{{}, {"start_line": 501}, {"end_line": 3}, {"end_line": 620}, {"start_line": 0}} {
+	for _, tc := range []struct {
+		bounds    map[string]any
+		want      int
+		next      string
+		satisfied bool
+	}{
+		{map[string]any{}, 500, "NextStartLine: 501", true},
+		{map[string]any{"start_line": 501}, 500, "NextStartLine: 1001", true},
+		{map[string]any{"end_line": 3}, 3, "NextStartLine: 4", true},
+		{map[string]any{"end_line": 2500}, 2000, "NextStartLine: 2001", false},
+		{map[string]any{"start_line": 0}, 0, "", false},
+	} {
 		args := map[string]any{"repo": "org/repo", "path": "long.txt", "plugins": []any{}}
-		for k, v := range bounds {
+		for k, v := range tc.bounds {
 			args[k] = v
 		}
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "read", Arguments: args})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bounds["start_line"] == 0 {
+		if tc.bounds["start_line"] == 0 {
 			if !res.IsError {
 				t.Fatal("explicit zero defaulted")
 			}
@@ -135,19 +146,20 @@ func TestExternalPluginContentOnlyHTTP(t *testing.T) {
 			t.Fatal(res)
 		}
 		text := res.Content[0].(*mcp.TextContent).Text
-		want := 500
-		if bounds["start_line"] == 501 {
-			want = 100
+		if strings.Count(text, "bounded-line") != tc.want || !strings.Contains(text, tc.next) {
+			t.Fatalf("%v: count %d", tc.bounds, strings.Count(text, "bounded-line"))
 		}
-		if bounds["end_line"] == 3 {
-			want = 3
+		if tc.satisfied == strings.Contains(text, "Next call: read") {
+			t.Fatalf("%v: next call hint: %v", tc.bounds, !tc.satisfied)
 		}
-		if strings.Count(text, "bounded-line") != want {
-			t.Fatalf("default range count %d", strings.Count(text, "bounded-line"))
-		}
-		if want == 500 && !strings.Contains(text, "NextStartLine: 501") {
-			t.Fatal("missing continuation")
-		}
+	}
+	// read_many items keep their 500-line cap.
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "read_many", Arguments: map[string]any{"repo": "org/repo", "plugins": []any{}, "files": []any{map[string]any{"path": "long.txt", "start_line": 1, "end_line": 2500}}}})
+	if err != nil || res.IsError {
+		t.Fatal(err, res)
+	}
+	if text := res.Content[0].(*mcp.TextContent).Text; strings.Count(text, "bounded-line") != 500 || !strings.Contains(text, "NextStartLine: 501") {
+		t.Fatalf("read_many item count %d", strings.Count(text, "bounded-line"))
 	}
 
 }

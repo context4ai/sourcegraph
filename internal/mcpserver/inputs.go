@@ -50,7 +50,7 @@ type readInput struct {
 	Revision  string               `json:"revision,omitempty" jsonschema:"Configured branch or eligible full 40-character lowercase SHA; omit for the default described in server instructions."`
 	Path      string               `json:"path" jsonschema:"Repository-relative file path."`
 	StartLine *int                 `json:"start_line,omitempty" jsonschema:"Inclusive first line; default 1."`
-	EndLine   *int                 `json:"end_line,omitempty" jsonschema:"Inclusive last line; omitted means start_line + 499. Returns at most 500 lines; larger ranges are paged with continuation fields."`
+	EndLine   *int                 `json:"end_line,omitempty" jsonschema:"Inclusive last line; omitted means start_line + 499 (500 lines). An explicit range returns at most 2000 lines; larger ranges are paged with continuation fields."`
 }
 
 type readManyFileInput struct {

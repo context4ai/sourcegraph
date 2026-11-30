@@ -139,11 +139,11 @@ func newHandler(s *service.Service, authorize Authorize, mode prepareMode, api A
 	register(server, "search", "Like rg at one commit: pattern is a regular expression (RE2, close to rg's default syntax) matched line by line against file contents. fixed_strings is -F, ignore_case is -i, glob is -g, output=files is -l; paths limits directories. Results use canonical file paths; Via records matching symlink aliases. Inspect Meta.Partial/Truncated/Coverage; zero hits do not prove absence outside coverage. Default output is content, 10 lines per file; lower max_lines_per_file to skim many files. A commit not indexed yet is still searched, by scanning its files (Meta.Unindexed; check Meta.StopReason); REVISION_NOT_SEARCHABLE names commits to search instead.", func(ctx context.Context, in searchInput) (any, error) {
 		return s.Search(ctx, in.Repo, contract.SearchRequest{Revision: in.Revision, Pattern: in.Pattern, FixedStrings: in.FixedStrings, IgnoreCase: in.IgnoreCase, Glob: in.Glob, Paths: in.Paths, Output: in.Output})
 	}, includePrepare)
-	register(server, "read", "Read UTF-8 text at one eligible revision; full mode reads Git directly, while monorepo content requires that group prepared at this SHA (CONTENT_NOT_READY). Omitted bounds default to start=1, end=start+499. end_line is an absolute ending line number, not a line count. Inclusive line range, maximum 500 lines and 256 KiB. Follows repository symlinks within available same-commit coverage; Path is canonical, Via records the requested alias. No LFS download.", func(ctx context.Context, in readInput) (any, error) {
+	register(server, "read", "Read UTF-8 text at one eligible revision; full mode reads Git directly, while monorepo content requires that group prepared at this SHA (CONTENT_NOT_READY). Omitted bounds default to start=1, end=start+499 (500 lines). end_line is an absolute ending line number, not a line count. Inclusive line range; an explicit range returns at most 2000 lines and 256 KiB, then continues: when more of the requested range remains, the output gives the exact next read call; when only the file continues, it says from which line. Follows repository symlinks within available same-commit coverage; Path is canonical, Via records the requested alias. No LFS download.", func(ctx context.Context, in readInput) (any, error) {
 		start, end := defaultReadRange(in.StartLine, in.EndLine)
 		return s.ReadWithPlugins(ctx, in.Repo, contract.ReadRequest{Revision: in.Revision, Path: in.Path, StartLine: start, EndLine: end}, connectionPlugins(ctx, in.Plugins))
 	}, includePrepare)
-	register(server, "read_many", "Read 1-10 known file ranges from the same repository at one fixed commit, resolved once. Group requests by (repository, original full SHA); never mix files from different repositories. Use paths returned by search/list rather than guessing them. Same readiness and permissions as read. Omitted bounds default to start=1, end=start+499. Each range is inclusive, at most 500 lines; shared limits are 1000 returned lines, 256 KiB content and 30 seconds, processed in input order. Inspect every item block: content and an error may coexist for a partial read. Continue a partial File at NextStartLine; retry an unread item with its original range in a smaller batch. Example files: [{path: \"a.ts\", start_line: 20, end_line: 60}, {path: \"b.ts\", start_line: 1, end_line: 40}]. Keep the returned commit as revision for follow-up reads. No automatic fetch or preparation.", func(ctx context.Context, in readManyInput) (any, error) {
+	register(server, "read_many", "Read 1-10 known file ranges from the same repository at one fixed commit, resolved once. Group requests by (repository, original full SHA); never mix files from different repositories. Use paths returned by search/list rather than guessing them. Same readiness and permissions as read. Omitted bounds default to start=1, end=start+499 (500 lines). Each range is inclusive, at most 500 lines; shared limits are 1000 returned lines, 256 KiB content and 30 seconds, processed in input order. Inspect every item block: content and an error may coexist for a partial read. When more of an item's requested range remains, its block gives the exact next read call; retry an unread item with its original range in a smaller batch. Example files: [{path: \"a.ts\", start_line: 20, end_line: 60}, {path: \"b.ts\", start_line: 1, end_line: 40}]. Keep the returned commit as revision for follow-up reads. No automatic fetch or preparation.", func(ctx context.Context, in readManyInput) (any, error) {
 		files := make([]contract.ReadItemRequest, len(in.Files))
 		for i, item := range in.Files {
 			start, end := defaultReadRange(item.StartLine, item.EndLine)
@@ -224,11 +224,13 @@ func register[In any](server *mcp.Server, name, description string, call func(co
 			blocks = []string{searchTextWithOptions(v, any(in).(searchInput))}
 		case "read":
 			if file, ok := v.(gitstore.File); ok {
-				blocks = []string{readText(any(in).(readInput).Repo, file)}
+				read := any(in).(readInput)
+				_, end := defaultReadRange(read.StartLine, read.EndLine)
+				blocks = []string{readText(readHint{repo: read.Repo, end: end, plugins: read.Plugins}, file)}
 			}
 		case "read_many":
 			if batch, ok := v.(service.ReadManyResult); ok {
-				blocks = readManyBlocks(batchRecoveryHints(batch, canPrepare))
+				blocks = readManyBlocks(batchRecoveryHints(batch, canPrepare), any(in).(readManyInput).Plugins)
 			}
 		}
 		if blocks == nil {

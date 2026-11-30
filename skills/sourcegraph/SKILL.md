@@ -34,12 +34,13 @@ When only MCP is configured (its token stays in the MCP configuration) and a com
 | Find repositories | `repositories` | `sourcegraph repos [--mine] [--tag T]...` |
 | Versions, jobs, readiness | `availability` | `sourcegraph status <repo>` |
 | Search like rg | `search` | `sourcegraph search -r <repo> [-F] [-i] [-l] [-g GLOB] PATTERN [PATH...]` |
-| Read lines | `read`, `read_many` | `sourcegraph read <repo> <path> --start N --end M`, `sourcegraph read-many` |
+| Read lines | `read`, `read_many` | `sourcegraph read <repo> <path> --start N --end M`, whole file `--all`; `sourcegraph read-many` |
 | Browse, compare | `list`, `diff` (`names_only` for the change list only) | `sourcegraph list`, `sourcegraph diff [--names-only]` |
 | Branches and tags | `refs`, `resolve` | `sourcegraph refs`, `sourcegraph resolve` |
 
 - `search` is rg at one commit: an RE2 pattern matched line by line against file contents (not paths); `fixed_strings`/`-F`, `ignore_case`/`-i`, `glob`/`-g` (prefix `!` to exclude), files only with `output: "files"`/`-l`. No lookaround, backreferences or multi-line matches.
 - Omitting the revision uses the last synchronized default-branch head. Pin the returned full commit SHA for follow-up reads and cite repo + full SHA + path + returned lines.
+- An MCP `read` without an end line returns 500 lines; an explicit range returns up to 2000 lines and 256 KiB per call (`read_many`: 500 lines per file, 1000 per batch). When the requested range was not finished, MCP text gives the exact next `read` call (same SHA, `start_line` = NextStartLine, within your end line) — make that call rather than guessing; when it only says the file continues, read on only if you need more. The CLI `sourcegraph read` reads 200 lines from `--start` (default 1) unless `--end` is given. For a whole file from the terminal use `sourcegraph read <repo> <path> --all` (one commit, continuous line numbers; it stops after 20000 lines with exit code 0, printing the command that continues on stderr, and `--json` output keeps `HasMore`/`NextStartLine`).
 - Zero hits do not prove absence (unsupported or oversized files are not indexed). A monorepo repository only covers its registered paths (`PATH_NOT_REGISTERED` outside them).
 - Not every commit has its own index (large repositories index the newest heads at a limited pace and keep older indexes in tiers). A commit without one is often answered exactly from a nearby index plus the files changed since (`Meta.Hybrid` with `Base` and `ChangedFiles`; a note in CLI and MCP text) — cite the requested commit as usual.
 - Otherwise a commit without an index is still searched: the service scans its files and marks the answer `Meta.Unindexed` (also a note in CLI and MCP text). Check `Meta.StopReason`: anything but `complete` means later files were not searched — narrow with paths or `-g` and search again. `UncoveredGroups` lists monorepo groups whose files are not here.

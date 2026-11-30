@@ -89,3 +89,35 @@ func TestReadContentStopsBackendReadAtRequestedRange(t *testing.T) {
 		t.Fatalf("budget should stop before draining the line: bytes=%d err=%v", reader.bytes, err)
 	}
 }
+
+func TestReadContentLineCaps(t *testing.T) {
+	input := strings.Repeat("x\n", 2500)
+	for _, tc := range []struct {
+		start, end, last int
+		truncated        bool
+	}{
+		{1, 500, 500, false},
+		{1, 2000, 2000, false},
+		{1, 2500, 2000, true},
+		{2001, 9000, 2500, false},
+	} {
+		out, err, _ := readContent(strings.NewReader(input), File{}, int64(len(input)), tc.start, tc.end, MaxReadBytes, false)
+		if err != nil || *out.ReturnedStartLine != tc.start || *out.ReturnedEndLine != tc.last || out.Truncated != tc.truncated || len(out.Content) != 2*(tc.last-tc.start+1) {
+			t.Fatalf("%d..%d: %+v %v", tc.start, tc.end, out, err)
+		}
+		more := tc.last < 2500
+		if *out.HasMore != more || more != (out.NextStartLine != nil) || (more && *out.NextStartLine != tc.last+1) {
+			t.Fatalf("%d..%d continuation: %+v", tc.start, tc.end, out)
+		}
+	}
+	batch, err, _ := readContent(strings.NewReader(input), File{}, int64(len(input)), 1, 2500, MaxReadBytes, true)
+	if err != nil || *batch.ReturnedEndLine != MaxBatchItemLines || !batch.Truncated || *batch.NextStartLine != MaxBatchItemLines+1 {
+		t.Fatalf("batch item cap: %+v %v", batch, err)
+	}
+	// 1000-byte lines reach the 256 KiB budget before 2000 lines.
+	long := strings.Repeat(strings.Repeat("y", 999)+"\n", 2000)
+	out, err, _ := readContent(strings.NewReader(long), File{}, int64(len(long)), 1, 2000, MaxReadBytes, false)
+	if err != nil || *out.ReturnedEndLine != MaxReadBytes/1000 || !out.Truncated || *out.NextStartLine != MaxReadBytes/1000+1 || len(out.Content) > MaxReadBytes {
+		t.Fatalf("byte cap: end=%v next=%v err=%v", *out.ReturnedEndLine, out.NextStartLine, err)
+	}
+}

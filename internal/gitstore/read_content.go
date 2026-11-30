@@ -14,9 +14,13 @@ import (
 // line, and stops immediately at the requested end. bufio may read ahead 4 KiB;
 // the caller kills the Git producer instead of draining the rest of the blob.
 func readContent(src io.Reader, result File, size int64, start, end, maxBytes int, batch bool) (File, error, int64) {
-	limited := end-start >= 500
+	maxLines := MaxReadLines
+	if batch {
+		maxLines = MaxBatchItemLines
+	}
+	limited := end-start >= maxLines
 	if limited {
-		end = start + 499
+		end = start + maxLines - 1
 	}
 	reader := bufio.NewReaderSize(io.LimitReader(src, MaxScanBytes), 4096)
 	var consumed int64

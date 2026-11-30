@@ -2,6 +2,8 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/context4ai/sourcegraph/internal/contract"
 	"github.com/context4ai/sourcegraph/internal/gitstore"
 	"github.com/context4ai/sourcegraph/internal/service"
+	"github.com/context4ai/sourcegraph/internal/wasmplugin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -38,16 +41,16 @@ func TestReadReadableWirePreservesRawContent(t *testing.T) {
 }
 
 func TestReadViewEmptyLFSAndLimits(t *testing.T) {
-	empty := readText("org/repo", gitstore.File{Path: "empty", HasMore: ptr(false)})
+	empty := readText(readHint{repo: "org/repo"}, gitstore.File{Path: "empty", HasMore: ptr(false)})
 	if strings.Contains(empty, "1: ") || !strings.Contains(empty, "No text lines") {
 		t.Fatal(empty)
 	}
-	lfs := readText("org/repo", gitstore.File{Path: "asset", IsLFSPointer: true, Content: "pointer\n", ReturnedStartLine: ptr(1), ReturnedEndLine: ptr(1), HasMore: ptr(false)})
+	lfs := readText(readHint{repo: "org/repo"}, gitstore.File{Path: "asset", IsLFSPointer: true, Content: "pointer\n", ReturnedStartLine: ptr(1), ReturnedEndLine: ptr(1), HasMore: ptr(false)})
 	if !strings.Contains(lfs, "LFS pointer") || strings.Contains(lfs, "2: ") {
 		t.Fatal(lfs)
 	}
 	file := gitstore.File{Content: strings.Repeat("🙂", readTextLimit), ReturnedStartLine: ptr(1), ReturnedEndLine: ptr(1)}
-	text := readText("org/repo", file)
+	text := readText(readHint{repo: "org/repo"}, file)
 	if len(text) > readTextLimit || !strings.Contains(text, "TextTruncated: true") || strings.Contains(text, "1: ") {
 		t.Fatal("display budget must omit complete lines")
 	}
@@ -110,5 +113,86 @@ func TestReadManyWirePartialAndHints(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatal("invalid batch reached handler")
+	}
+}
+
+// hintArgs extracts the JSON arguments of the first "<label> read {...}" line.
+func hintArgs(t *testing.T, text, label string) map[string]any {
+	t.Helper()
+	_, rest, found := strings.Cut(text, label+" read ")
+	if !found {
+		t.Fatalf("no %s in:\n%s", label, text)
+	}
+	line, _, _ := strings.Cut(rest, "\n")
+	args := map[string]any{}
+	if err := json.Unmarshal([]byte(line), &args); err != nil {
+		t.Fatalf("%s is not JSON: %s", label, line)
+	}
+	return args
+}
+
+func TestReadTextGivesNextCall(t *testing.T) {
+	sha, served := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	partial := func(path string) gitstore.File {
+		return gitstore.File{Path: path, Commit: sha, Content: "x\n", ReturnedStartLine: ptr(2000), ReturnedEndLine: ptr(2000), NextStartLine: ptr(2001), HasMore: ptr(true), Truncated: true}
+	}
+	text := readText(readHint{repo: "org/repo", end: 9000}, partial("src/a&b.go"))
+	if want := `Next call: read {"repo":"org/repo","revision":"` + sha + `","path":"src/a&b.go","start_line":2001,"end_line":4000}`; !strings.Contains(text, want) {
+		t.Fatal(text)
+	}
+	// The continuation stays within the requested range.
+	if args := hintArgs(t, readText(readHint{repo: "org/repo", end: 2500}, partial("a")), "Next call:"); args["end_line"] != float64(2500) {
+		t.Fatal(args)
+	}
+	// Quotes, backslashes and Unicode survive as one JSON string.
+	odd := `dir/"q" \ 中文🙂.go`
+	if args := hintArgs(t, readText(readHint{repo: "org/repo", end: 9000}, partial(odd)), "Next call:"); args["path"] != odd {
+		t.Fatal(args)
+	}
+	// An explicit plugins value is carried; an omitted one is not.
+	if args := hintArgs(t, readText(readHint{repo: "org/repo", end: 9000, plugins: []wasmplugin.Request{}}, partial("a")), "Next call:"); fmt.Sprint(args["plugins"]) != "[]" {
+		t.Fatal(args)
+	}
+	if args := hintArgs(t, readText(readHint{repo: "org/repo", end: 9000, plugins: []wasmplugin.Request{{Name: "context-evidence"}}}, partial("a")), "Next call:"); fmt.Sprint(args["plugins"]) != "[map[name:context-evidence]]" {
+		t.Fatal(args)
+	}
+	if args := hintArgs(t, text, "Next call:"); args["plugins"] != nil {
+		t.Fatal(args)
+	}
+	// A branch answered from an older head continues at the served commit.
+	servedFile := partial("a")
+	servedFile.Commit, servedFile.ServedHead = served, &contract.ServedHead{Branch: "main", Latest: sha, Served: served}
+	if args := hintArgs(t, readText(readHint{repo: "org/repo", end: 9000}, servedFile), "Next call:"); args["revision"] != served {
+		t.Fatal(args)
+	}
+	// An invalid NextStartLine never yields a call, even with an unbounded end.
+	bad := partial("a")
+	bad.NextStartLine = ptr(-5)
+	if text := readText(readHint{repo: "org/repo", end: int(^uint(0) >> 1)}, bad); strings.Contains(text, "Next call") {
+		t.Fatal(text)
+	}
+	// A satisfied request only says where the file continues.
+	done := readText(readHint{repo: "org/repo", end: 500}, gitstore.File{Path: "a", Commit: sha, Content: "x\n", ReturnedStartLine: ptr(500), ReturnedEndLine: ptr(500), NextStartLine: ptr(501), HasMore: ptr(true)})
+	if strings.Contains(done, "Next call") || !strings.Contains(done, "the file continues from line 501") {
+		t.Fatal(done)
+	}
+	if eof := readText(readHint{repo: "org/repo", end: 9000}, gitstore.File{Path: "a", Commit: sha, Content: "x\n", ReturnedStartLine: ptr(1), ReturnedEndLine: ptr(1), HasMore: ptr(false)}); strings.Contains(eof, "Next call") || strings.Contains(eof, "continues") {
+		t.Fatal(eof)
+	}
+	batch := service.ReadManyResult{Repository: "org/repo", Commit: sha, Items: []service.ReadManyItem{
+		{Request: contract.ReadItemRequest{Path: "a", StartLine: 1, EndLine: 300}, File: &gitstore.File{Path: "a", Commit: sha, Content: "x\n", ReturnedStartLine: ptr(1), ReturnedEndLine: ptr(1), NextStartLine: ptr(2), HasMore: ptr(true), Truncated: true}, Error: &service.ReadManyError{Code: "READ_BUDGET_EXCEEDED", Message: "Batch content budget reached."}},
+		{Request: contract.ReadItemRequest{Path: "b", StartLine: 5, EndLine: 80}, Error: &service.ReadManyError{Code: "READ_BUDGET_EXCEEDED", Message: "Batch content budget reached."}},
+		{Request: contract.ReadItemRequest{Path: "c", StartLine: 1, EndLine: 2}, Error: &service.ReadManyError{Code: "FILE_NOT_FOUND", Message: "Missing."}},
+		{Request: contract.ReadItemRequest{Path: "d", StartLine: 0, EndLine: 2}, Error: &service.ReadManyError{Code: "READ_BUDGET_EXCEEDED", Message: "Batch content budget reached."}},
+	}}
+	blocks := readManyBlocks(batch, []wasmplugin.Request{})
+	if !strings.Contains(blocks[0], `Next call: read {"repo":"org/repo","revision":"`+sha+`","path":"a","start_line":2,"end_line":300,"plugins":[]}`) {
+		t.Fatal(blocks[0])
+	}
+	if !strings.Contains(blocks[1], `Retry call: read {"repo":"org/repo","revision":"`+sha+`","path":"b","start_line":5,"end_line":80,"plugins":[]}`) {
+		t.Fatal(blocks[1])
+	}
+	if strings.Contains(blocks[2], "call: read") || strings.Contains(blocks[3], "call: read") {
+		t.Fatal(blocks[2] + blocks[3])
 	}
 }

@@ -27,7 +27,9 @@ For an MCP client supporting Streamable HTTP:
 {"mcpServers":{"sourcegraph":{"url":"https://context4ai.org/sourcegraph/mcp"}}}
 ```
 
-`read_many` reads several files or line ranges in one call. Repository read plugins enrich `read` and `read_many`; see [repository plugins](ref/repository-plugins.md).
+`read` returns at most 2000 lines and 256 KiB per call, whichever comes first; an omitted `end_line` reads 500 lines (MCP), and a larger range returns its first 2000 lines with `HasMore` and `NextStartLine` (HTTP `POST /v1/repo/read` takes an explicit `EndLine`). When more of the requested range remains, the MCP text gives the exact next call — `read` with the same `repo`, the full commit as `revision`, the canonical `path`, `start_line` = NextStartLine and `end_line` within the requested end, plus an explicitly passed `plugins` value; when the range is complete but the file continues, it only says from which line.
+
+`read_many` reads several files or line ranges in one call: at most 500 lines per file and 1000 lines, 256 KiB and 30 seconds per batch. Repository read plugins enrich `read` and `read_many`; see [repository plugins](ref/repository-plugins.md).
 
 Other tools accept a monitored branch or a full SHA. To work with any other branch or a tag, find it with `refs` if needed, `resolve` it to a full SHA, and use that SHA. When `indexed` is false, a repository manager prepares that SHA first.
 
@@ -163,7 +165,7 @@ A temporary token is a personal token of the same owner with these properties:
 
 ### Command-line client `sourcegraph`
 
-`npm i -g @c4a/sourcegraph` installs `sourcegraph`, a fuller client that also registers and manages repositories, personal tokens and site settings. `sourcegraph login` signs in through the website and stores a 90-day personal token; `sourcegraph --help` lists every command. See [cli/README.md](../cli/README.md). The agent skill in [skills/sourcegraph](../skills/sourcegraph/SKILL.md) teaches agents to use MCP or this CLI: `npx skills add context4ai/sourcegraph --skill sourcegraph`.
+`npm i -g @c4a/sourcegraph` installs `sourcegraph`, a fuller client that also registers and manages repositories, personal tokens and site settings. `sourcegraph login` signs in through the website and stores a 90-day personal token; `sourcegraph --help` lists every command. `sourcegraph read <repo> <path> --all` reads a whole file page by page at one commit (stopping after 20000 lines with exit code 0 and the command that continues). See [cli/README.md](../cli/README.md). The agent skill in [skills/sourcegraph](../skills/sourcegraph/SKILL.md) teaches agents to use MCP or this CLI: `npx skills add context4ai/sourcegraph --skill sourcegraph`.
 
 ## Remote reads
 

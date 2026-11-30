@@ -356,11 +356,25 @@ func TestReadManyOversizedRangeContinuesAndPreservesOtherResults(t *testing.T) {
 		t.Fatalf("continuation: %+v %v", next, err)
 	}
 	first, err := s.Read(context.Background(), "org/repo", contract.ReadRequest{Path: "long", StartLine: 1, EndLine: 620})
-	if err != nil || !first.Truncated || *first.NextStartLine != 501 {
+	// A single read allows 2000 lines, so the same range is complete there.
+	if err != nil || first.Truncated || *first.HasMore || *first.ReturnedEndLine != 620 {
 		t.Fatalf("single: %+v %v", first, err)
 	}
 	short, err := s.Read(context.Background(), "org/repo", contract.ReadRequest{Path: "good", StartLine: 1, EndLine: 620})
 	if err != nil || short.Truncated || *short.HasMore {
 		t.Fatalf("short file: %+v %v", short, err)
+	}
+}
+
+func TestReadManyItemStaysAt500WhileReadAllows2000(t *testing.T) {
+	s, _, _, _ := readManyFixture(t, map[string]string{"long": strings.Repeat("line\n", 2500)})
+	out, err := s.ReadMany(context.Background(), "org/repo", "", []contract.ReadItemRequest{{Path: "long", StartLine: 1, EndLine: 2500}})
+	f := out.Items[0].File
+	if err != nil || out.Items[0].Error != nil || f == nil || *f.ReturnedEndLine != 500 || *f.NextStartLine != 501 || !f.Truncated || out.ReturnedLines != 500 {
+		t.Fatalf("read_many item: %+v %v", out, err)
+	}
+	single, err := s.Read(context.Background(), "org/repo", contract.ReadRequest{Path: "long", StartLine: 1, EndLine: 2500})
+	if err != nil || *single.ReturnedEndLine != 2000 || *single.NextStartLine != 2001 || !single.Truncated || !*single.HasMore {
+		t.Fatalf("read: %+v %v", single, err)
 	}
 }
