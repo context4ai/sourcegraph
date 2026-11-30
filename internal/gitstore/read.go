@@ -11,6 +11,15 @@ import (
 const MaxReadBytes = 256 << 10
 const MaxScanBytes = 8 << 20
 
+// DefaultReadLines applies when a caller omits the end line; an explicit range
+// returns at most MaxReadLines (MaxBatchItemLines per batch item), then
+// continues at NextStartLine.
+const (
+	DefaultReadLines  = 500
+	MaxReadLines      = 2000
+	MaxBatchItemLines = 500
+)
+
 func sortEntries(entries []Entry) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 }

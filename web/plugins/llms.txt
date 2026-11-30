@@ -38,7 +38,7 @@ url = "https://example.org/sourcegraph/mcp?plugins=auto"
 
 **Agent 使用流程**
 
-1. 已知 repo/path 时直接 read；多个已知行段使用 read_many。行号可省略：start_line 默认 1，end_line 默认 start_line+499，仍遵守批读共享预算；续读按返回 NextStartLine。不必为了插件先调用 discovery 或 resolve。
+1. 已知 repo/path 时直接 read；多个已知行段使用 read_many。行号可省略：start_line 默认 1，end_line 默认 start_line+499；单次 read 显式范围最多 2000 行，read_many 每项最多 500 行并遵守批读共享预算。请求范围没读完时按文本中的 Next call 续读（同一 commit，从 NextStartLine 开始）。不必为了插件先调用 discovery 或 resolve。
 2. 未知路径时先 search，使用返回的完整 commit 继续读取。read/read_many 不会自动收到先前 search 的查询词。
 3. 连接 plugins=auto 时，省略工具参数 plugins 即可运行声明默认启用的插件。不应仅为了启用默认插件重复读取同一内容。
 4. 直接阅读每个 content 文本块：包含定位、原文及对应的插件补充。整批补充放末尾；不需要再读取 structuredContent。

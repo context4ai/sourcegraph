@@ -171,11 +171,51 @@ async function logout(ctx: Ctx) {
 
 // ---------- read ----------
 async function readFile(ctx: Ctx, repo: string, path: string, o: Opts) {
-  const r = await ctx.client.call('/v1/repo/read', { query: repoQ(repo), body: { Revision: o.rev || '', Path: path, StartLine: Number(o.start || 1), EndLine: Number(o.end || 200) } });
+  if (o.all) return readAll(ctx, repo, path, o);
+  const start = Number(o.start || 1);
+  const r = await ctx.client.call('/v1/repo/read', { query: repoQ(repo), body: { Revision: o.rev || '', Path: path, StartLine: start, EndLine: o.end !== undefined ? Number(o.end) : start + 199 } });
   servedNote(r);
-  if (jsonOutput) return r;
+  return jsonOutput ? r : fileText(repo, r);
+}
+function fileText(repo: string, r: any): string {
   const lines = String(r.Content || '').replace(/\n$/, '').split('\n');
   return `# ${repo}@${String(r.Commit).slice(0, 12)} ${r.Path} lines ${r.ReturnedStartLine}-${r.ReturnedEndLine}${r.HasMore ? ` (more from ${r.NextStartLine})` : ''}\n` + lines.map((l, i) => `${String(r.ReturnedStartLine + i).padStart(5)}  ${l}`).join('\n');
+}
+// shellWord quotes a value for a POSIX shell command line when needed.
+function shellWord(v: string): string {
+  return /^[\w@%+=:,./-]+$/.test(v) ? v : `'${v.replace(/'/g, `'\\''`)}'`;
+}
+// readAll follows NextStartLine page by page, at most 2000 lines per request
+// (older servers answer 500), pinned to the first page's commit, and stops
+// after READ_ALL_LINES lines with the command that continues. Stopping there
+// is not an error: the exit code stays 0 and HasMore remains true.
+const READ_ALL_LINES = 20000;
+async function readAll(ctx: Ctx, repo: string, path: string, o: Opts) {
+  if (o.end !== undefined) throw new Error('--all reads to the end of the file; use --start/--end without --all for a range');
+  const first = Number(o.start || 1);
+  let start = first, rev = o.rev || '', file: any;
+  for (;;) {
+    const end = Math.min(start + 1999, first + READ_ALL_LINES - 1);
+    const r = await ctx.client.call('/v1/repo/read', { query: repoQ(repo), body: { Revision: rev, Path: path, StartLine: start, EndLine: end } });
+    if (r.ReturnedStartLine == null ? r.HasMore : r.ReturnedStartLine !== start) throw new Error(`the server answered from line ${r.ReturnedStartLine ?? '(none)'} when asked for line ${start}`);
+    if (!file) { servedNote(r); file = r; rev = r.Commit; } else {
+      file.Content += r.Content || '';
+      if (r.ReturnedEndLine != null) file.ReturnedEndLine = r.ReturnedEndLine;
+      file.Truncated = r.Truncated;
+    }
+    file.HasMore = r.HasMore;
+    file.NextStartLine = r.NextStartLine;
+    if (!r.HasMore) break;
+    if (r.NextStartLine == null) throw new Error(`the server reported more content after line ${r.ReturnedEndLine ?? start} without NextStartLine`);
+    if (!(r.NextStartLine > start)) throw new Error(`the server did not advance: NextStartLine ${r.NextStartLine} for a page starting at line ${start}`);
+    if (r.ReturnedEndLine != null && r.NextStartLine !== r.ReturnedEndLine + 1) throw new Error(`the server skipped lines: NextStartLine ${r.NextStartLine} after a page ending at line ${r.ReturnedEndLine}`);
+    if (r.NextStartLine > first + READ_ALL_LINES - 1) {
+      if (!jsonOutput) console.error(`note: stopped after ${READ_ALL_LINES} lines; continue with: sourcegraph read --rev ${shellWord(rev)} --start ${r.NextStartLine} --all -- ${shellWord(repo)} ${shellWord(path)}`);
+      break;
+    }
+    start = r.NextStartLine;
+  }
+  return jsonOutput ? file : fileText(repo, file);
 }
 
 // ---------- repository registration ----------
@@ -338,7 +378,7 @@ const C: Record<string, Command> = {
     for (const f of files) for (const m of f.LineMatches || []) out.push(`${f.FileName}:${m.LineNumber}: ${Buffer.from(m.Line || '', 'base64').toString('utf8').replace(/\n$/, '')}`);
     return out.join('\n');
   } },
-  read: { usage: 'read <repo> <path> [--rev REV] [--start N] [--end N]', summary: 'Read lines of a file', options: { rev: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' } }, run: (ctx, a, o) => readFile(ctx, need(a[0], 'repo'), need(a[1], 'path'), o) },
+  read: { usage: 'read <repo> <path> [--rev REV] [--start N] [--end N]\n  read <repo> <path> --all [--rev REV] [--start N]\n\n  Without --end, reads 200 lines from --start (default 1); up to 2000 lines per call.\n  --all reads to the end of the file at the first page\'s commit and stops after\n  20000 lines with exit code 0: stderr notes the command that continues, and\n  --json output keeps HasMore/NextStartLine.', summary: 'Read lines of a file, or the whole file with --all', options: { rev: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' }, all: { type: 'boolean' } }, run: (ctx, a, o) => readFile(ctx, need(a[0], 'repo'), need(a[1], 'path'), o) },
   'read-many': { usage: 'read-many <repo> --rev REV <path[:start-end]>...', summary: 'Read several files or ranges at one commit', options: { rev: { type: 'string' } }, run: async (ctx, a, o) => {
     const repo = need(a[0], 'repo'), out: unknown[] = [];
     for (const spec of a.slice(1)) { const [path, range] = spec.split(':'); const [s, e] = (range || '1-200').split('-'); out.push(await readFile(ctx, repo, path, { ...o, start: s, end: e })); }

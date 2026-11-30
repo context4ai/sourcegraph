@@ -34,7 +34,7 @@ func ValidateReadRange(path string, start, end int) error {
 		return err
 	}
 	if start < 1 || end < start {
-		return contract.Fail("INVALID_LINE_RANGE", fmt.Sprintf("Invalid line range %d..%d: start_line must be positive and end_line must be >= start_line. Bounds are inclusive; at most 500 lines are returned per item.", start, end), 400)
+		return contract.Fail("INVALID_LINE_RANGE", fmt.Sprintf("Invalid line range %d..%d: start_line must be positive and end_line must be >= start_line. Bounds are inclusive; at most %d lines are returned per read (%d per batch item).", start, end, MaxReadLines, MaxBatchItemLines), 400)
 	}
 	return nil
 }
