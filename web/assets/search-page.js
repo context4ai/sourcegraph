@@ -155,6 +155,17 @@ async function prepare() {
   $('#retry').onclick=()=>schedule(true);
  }catch(e){if(seq===state.seq)errorNotice(e);}
 }
+// The hover card of a result in the field: path, match count with line
+// numbers, and the first matching lines (highlighted like the result list).
+function hitCard(f,filesOnly){
+ const slash=f.path.lastIndexOf('/'), nums=f.lines.map(l=>l.LineNumber), shown=nums.slice(0,12);
+ const count=filesOnly?t('命中文件','matching file'):!f.lines.length?t('路径命中','path match'):t(f.count+' 处',f.count+(f.count>1?' matches':' match'));
+ const where=shown.length?' · '+t('行 ','lines ')+shown.join(', ')+(nums.length>shown.length?t(' 等 '+nums.length+' 行',' and '+(nums.length-shown.length)+' more'):''):'';
+ const lines=f.lines.slice(0,3).map(l=>'<div class="flex gap-2.5"><span class="w-9 shrink-0 select-none text-right text-paper/50">'+l.LineNumber+'</span><span class="min-w-0 truncate whitespace-pre">'+highlightBytes(l.Line,l.LineFragments).replace(/\r?\n$/,'')+'</span></div>').join('');
+ return '<div class="field-tip"><p class="break-all font-mono text-[12px]"><span class="text-paper/60">'+esc(f.path.slice(0,slash+1))+'</span>'+esc(f.path.slice(slash+1))+'</p>'+
+  '<p class="mt-1 text-[11.5px] text-paper/60">'+count+where+'</p>'+
+  (lines?'<div class="mt-2 font-mono text-[11.5px] leading-[1.65]">'+lines+'</div>':'')+'</div>';
+}
 function renderResults() {
  const out=state.result;if(!out){$('#results').innerHTML='';return;}
  const commit=out.meta.Commit, repo=out.meta.Repository;
@@ -193,7 +204,8 @@ async function search(push=false) {
   state.result=normalizeSearch(out,repo,revision);state.roundtrip=Math.round(performance.now()-start);state.showAll=false;
   if(!FULL_SHA.test(revision)){const mains=(row(repo)?.policy?.branches||[]).filter(b=>b==='main'||b==='master');state.branch=revision||row(repo)?.default_branch||(mains.length===1?mains[0]:'');}
   state.revision=state.result.meta.Commit;scope();queryURL(false,q);
-  field.settle(state.result.files.map(f=>{const line=f.lines[0]?.LineNumber;return {key:f.path,n:f.count,label:f.path.split('/').at(-1)+(line?':'+line:''),href:codeURL(repo,state.result.meta.Commit,f.path,line?[line,line]:null,state.branch)};}));metrics(state.result);setState(out.Meta.Partial||out.Meta.Truncated?'partial':state.result.files.length?'done':'empty');
+  const filesOnly=state.result.meta.FilesOnly;
+  field.settle(state.result.files.map(f=>{const line=f.lines[0]?.LineNumber;return {key:f.path,n:f.count,label:f.path.split('/').at(-1)+(line?':'+line:''),href:codeURL(repo,state.result.meta.Commit,f.path,line?[line,line]:null,state.branch),tip:()=>hitCard(f,filesOnly)};}));metrics(state.result);setState(out.Meta.Partial||out.Meta.Truncated?'partial':state.result.files.length?'done':'empty');
   if(q.pattern===input.value&&document.startViewTransition&&!matchMedia('(prefers-reduced-motion: reduce)').matches)document.startViewTransition(renderResults);else renderResults();
  }catch(e){if(seq===state.seq&&e.name!=='AbortError')errorNotice(e);}finally{if(seq===state.seq)$('#progress').classList.remove('on');}
 }
