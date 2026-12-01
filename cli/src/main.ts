@@ -5,9 +5,10 @@ import { hostname } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { Client, ApiError, idempotencyKey } from './api.js';
-import { SITES, DEFAULT_SITE, DEPLOYMENT, loadConfig, saveConfig, resolveSite, resolveToken, normalizeSite, siteName, configPath } from './config.js';
+import { SITES, DEFAULT_SITE, DEPLOYMENT, loadConfig, saveConfig, resolveSite, resolveToken, normalizeSite, siteName, configPath, alternateSite } from './config.js';
 import { settingsUpdate, parseAssignments, SETTING_KEYS } from './settings.js';
 import { VERSION } from './version.js';
+import { enableFamilyFallback, diagnose, diagnosisText, advise } from './network.js';
 
 type Opts = Record<string, any>;
 interface Ctx { client: Client; site: string; json: boolean; yes: boolean }
@@ -155,18 +156,18 @@ async function login(ctx: Ctx, _a: string[], o: Opts) {
   return jsonOutput ? me : `Signed in to ${ctx.site} as ${me.user.name} (${me.user.role}). Token saved in ${configPath()}.`;
 }
 async function logout(ctx: Ctx) {
-  const config = loadConfig();
-  const token = config.tokens?.[ctx.site];
-  if (!token) return `Not signed in to ${ctx.site}.`;
+  const config = loadConfig(), site = ctx.site;
+  const token = config.tokens?.[site];
+  if (!token) return `Not signed in to ${site}.`;
   let revoked = false;
   try {
     const keys = await ctx.client.call('/auth/api-keys', { query: { limit: 100 } });
     const mine = (keys.items || []).find((k: any) => k.key_prefix && token.startsWith(k.key_prefix));
     if (mine) revoked = (await ctx.client.call('/auth/api-keys/' + encodeURIComponent(mine.id), { method: 'DELETE' })).deleted === true;
   } catch (e) { if (!(e instanceof ApiError) || e.status !== 401) throw e; }
-  delete config.tokens![ctx.site];
+  delete config.tokens![site];
   saveConfig(config);
-  return revoked ? `Signed out of ${ctx.site}; the token was revoked.` : `Signed out of ${ctx.site}. The token could not be revoked here (already invalid, or not found); check User settings → API Tokens.`;
+  return revoked ? `Signed out of ${site}; the token was revoked.` : `Signed out of ${site}. The token could not be revoked here (already invalid, or not found); check User settings → API Tokens.`;
 }
 
 // ---------- read ----------
@@ -510,6 +511,19 @@ const C: Record<string, Command> = {
     }
     throw new Error('Unknown admin command. See: sourcegraph admin --help');
   } },
+  doctor: { usage: 'doctor', summary: 'Check the connection to the site: DNS, IPv4/IPv6 addresses, HTTPS and sign-in', run: async ctx => {
+    const others = Object.keys(SITES).filter(id => id !== siteName(ctx.site));
+    const d = await diagnose(ctx.site, ctx.client.token ? () => ctx.client.call('/auth/me') : undefined, others);
+    const alt = alternateSite(ctx.site);
+    if (alt && !d.https.ok) {
+      const a = (await diagnose(alt)).https;
+      d.alternate = { site: siteName(alt), ok: a.ok, status: a.status, error: a.error };
+      d.advice = advise(d, others);
+    }
+    if (d.https.ok && d.sign_in?.ok !== false) return jsonOutput ? d : diagnosisText(d);
+    print(jsonOutput ? d : diagnosisText(d));
+    throw new Error(!d.https.status ? 'the site cannot be reached from here' : !d.https.ok ? 'the site is not ready' : 'the sign-in failed');
+  } },
   mcp: { usage: 'mcp', summary: 'Print an MCP client configuration for this site and token', run: async ctx => {
     const token = resolveToken(ctx.site);
     return { mcpServers: { [DEPLOYMENT.mcp_server_name || 'sourcegraph']: { type: 'http', url: ctx.site + '/mcp?plugins=auto', ...(token ? { headers: { Authorization: 'Bearer <your token: sourcegraph tokens create mcp>' } } : {}) } } };
@@ -524,6 +538,7 @@ function help(name?: string): string {
 }
 
 export async function main(argv: string[]): Promise<number> {
+  enableFamilyFallback();
   // The command is the first positional once the global flags (and their values) are set aside.
   const name = parseArgs({ args: argv, options: { site: { type: 'string' }, url: { type: 'string' } }, allowPositionals: true, strict: false }).positionals[0];
   const cmd = name ? C[name] : undefined;
@@ -537,13 +552,18 @@ export async function main(argv: string[]): Promise<number> {
   jsonOutput = !!o.json;
   try {
     const site = resolveSite(o.url || o.site);
-    const ctx: Ctx = { site, client: new Client(site, resolveToken(site)), json: jsonOutput, yes: !!o.yes };
+    const alt = alternateSite(site);
+    const ctx: Ctx = { site, client: new Client(site, resolveToken(site), alt ? { site: alt, token: resolveToken(alt), onSwitch: (to, why) => {
+      ctx.site = to;
+      console.error(`note: ${site} cannot be reached from here (${why}); used ${to}, the same service with the same data. To use it by default: sourcegraph config set site ${siteName(to)}`);
+    } } : undefined), json: jsonOutput, yes: !!o.yes };
     print(await cmd.run(ctx, parsed.positionals.slice(1), o));
     return 0;
   } catch (e: any) {
     if (e instanceof ApiError) {
       console.error(`error: ${e.message === e.code ? e.code : `${e.message} (${e.code})`}${e.status ? ` [HTTP ${e.status}]` : ''}`);
       if (e.status === 401) console.error('Sign in with: sourcegraph login');
+      if (e.code === 'NETWORK_ERROR') console.error('Check the connection with: sourcegraph doctor');
       if (e.code === 'REPOSITORY_OUTSIDE_TOKEN_SCOPE') console.error('See the scope with: sourcegraph tokens; change it with: sourcegraph tokens scope <id> --all-tags --include-public');
       if (jsonOutput && e.body) console.log(JSON.stringify(e.body, null, 2));
     } else console.error('error: ' + (e?.message || e));

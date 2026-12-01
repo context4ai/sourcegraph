@@ -1,6 +1,6 @@
 {
   "name": "@c4a/sourcegraph",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Command-line client for Sourcegraph: search and read code at pinned commits, register and manage repositories, personal and site settings.",
   "license": "MIT",
   "type": "module",
@@ -14,7 +14,7 @@
     "directory": "cli"
   },
   "engines": {
-    "node": ">=18.3"
+    "node": ">=18.18"
   },
   "scripts": {
     "build": "node ../scripts/sync-deployment.mjs && bun build src/main.ts --target node --outfile dist/sourcegraph.js && node -e \"const f='dist/sourcegraph.js',fs=require('fs');const s=fs.readFileSync(f,'utf8');fs.writeFileSync(f,(s.startsWith('#!')?'':'#!/usr/bin/env node\\n')+s);fs.chmodSync(f,0o755)\"",
