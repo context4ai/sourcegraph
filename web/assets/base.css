@@ -61,6 +61,8 @@ kbd { font-family: var(--font-mono); font-size: 10.5px; padding: 1px 5px; border
 
 /* Code. */
 mark.hit { background: oklch(var(--hit)); color: inherit; border-radius: 2px; padding: 0 1px; }
+/* Search field hover card (dark tip): matches keep readable ink on the hit colour. */
+.field-tip mark.hit { color: oklch(var(--ink)); }
 .code-line { display: flex; }
 .code-line.sel { background: oklch(var(--live) / 0.08); box-shadow: inset 2px 0 oklch(var(--live)); }
 .tok-k { color: oklch(0.55 0.17 300); }
