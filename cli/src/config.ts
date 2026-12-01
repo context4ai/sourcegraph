@@ -7,7 +7,7 @@ import deployment from '../../config/deployment.json' with { type: 'json' };
 
 // The sites come from the deployment profile (config/deployment.json), bundled
 // at build time: a private deployment builds a CLI that knows its own sites.
-export interface Site { id: string; label: string; url: string; aliases?: string[]; cli?: string }
+export interface Site { id: string; label: string; url: string; aliases?: string[]; cli?: string; production_entry?: { site: string } }
 export const DEPLOYMENT = deployment as unknown as {
   sites: Site[]; default_site: string; site_aliases?: Record<string, string>; public_url?: string;
   site_notice?: { site: string; recommend: string; cli?: string };
@@ -53,6 +53,20 @@ export function siteName(url: string): string {
   for (const [k, v] of Object.entries(SITES)) if (v === url) return k;
   for (const s of DEPLOYMENT.sites) if ((s.aliases || []).map(trim).includes(url)) return s.id;
   return url;
+}
+
+// alternateSite is the other entry of the same service (a site and its
+// production entry): same data and same tokens, reached over another network
+// path. Undefined for a site without one.
+export function alternateSite(url: string): string | undefined {
+  const id = siteName(url);
+  for (const s of DEPLOYMENT.sites) {
+    const other = s.production_entry?.site;
+    if (!other || !SITES[other]) continue;
+    if (s.id === id) return SITES[other];
+    if (other === id) return SITES[s.id];
+  }
+  return undefined;
 }
 
 // --site/--url, then SOURCEGRAPH_URL, then the saved site, then the default site.
