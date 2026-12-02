@@ -113,3 +113,15 @@ test('a request the server may have received is never sent to the other entry', 
     assert.equal(other, 0);
   } finally { drop.close(); live.close(); }
 });
+
+test('advise names a family that connects but does not complete TLS', () => {
+  const d = base([
+    { address: '10.0.0.1', family: 4, ok: true, ms: 5, tls: { ok: false, error: 'TLS_HANDSHAKE_TIMEOUT' } },
+    { address: 'fd00::1', family: 6, ok: true, ms: 5, tls: { ok: true, ms: 20 } },
+  ]);
+  const out = advise(d);
+  assert.match(out[0], /IPv4 addresses accept connections here but do not complete TLS; IPv6 does/);
+  assert.match(out[1], /--dns-result-order=ipv6first/);
+  const none = base([{ address: '10.0.0.1', family: 4, ok: true, ms: 5, tls: { ok: false, error: 'TLS_HANDSHAKE_TIMEOUT' } }], { ok: false, ms: 1, error: 'x' });
+  assert.match(advise(none, ['cn'])[0], /no address completes TLS.*sourcegraph doctor --site cn/);
+});

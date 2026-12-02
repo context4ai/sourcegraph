@@ -1,7 +1,7 @@
 {
   "name": "sourcegraph",
   "description": "Search and read code in a Sourcegraph service at pinned commits, and register or maintain its repositories, through MCP or the sourcegraph CLI.",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "author": {
     "name": "context4ai"
   },

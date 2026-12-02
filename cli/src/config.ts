@@ -19,7 +19,22 @@ const ALIASES: Record<string, string> = DEPLOYMENT.site_aliases || {};
 export const DEFAULT_SITE = SITES[DEPLOYMENT.default_site] || trim(DEPLOYMENT.sites[0].url);
 const SITE_IDS = DEPLOYMENT.sites.map(s => s.id);
 
-export interface Config { site?: string; tokens?: Record<string, string> }
+export interface Config { site?: string; tokens?: Record<string, string>; routes?: Record<string, { family: number; at: string }> }
+
+// The address family (4 or 6) whose TLS handshake last completed for a host,
+// so later commands try it first. Kept for a week; refreshed at most daily.
+const ROUTE_TTL = 7 * 24 * 3600_000, ROUTE_REFRESH = 24 * 3600_000;
+export const preferredFamily = {
+  get(host: string): number | undefined {
+    const r = loadConfig().routes?.[host];
+    return r && Date.now() - Date.parse(r.at) < ROUTE_TTL ? r.family : undefined;
+  },
+  set(host: string, family: number): void {
+    const c = loadConfig(), r = c.routes?.[host];
+    if (r && r.family === family && Date.now() - Date.parse(r.at) < ROUTE_REFRESH) return;
+    try { saveConfig({ ...c, routes: { ...(c.routes || {}), [host]: { family, at: new Date().toISOString() } } }); } catch { /* read-only home: just do not remember */ }
+  },
+};
 
 export function configPath(): string {
   const base = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');

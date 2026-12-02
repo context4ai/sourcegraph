@@ -5,7 +5,7 @@ import { hostname } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { Client, ApiError, idempotencyKey } from './api.js';
-import { SITES, DEFAULT_SITE, DEPLOYMENT, loadConfig, saveConfig, resolveSite, resolveToken, normalizeSite, siteName, configPath, alternateSite } from './config.js';
+import { SITES, DEFAULT_SITE, DEPLOYMENT, loadConfig, saveConfig, resolveSite, resolveToken, normalizeSite, siteName, configPath, alternateSite, preferredFamily } from './config.js';
 import { settingsUpdate, parseAssignments, SETTING_KEYS } from './settings.js';
 import { VERSION } from './version.js';
 import { enableFamilyFallback, diagnose, diagnosisText, advise } from './network.js';
@@ -513,7 +513,7 @@ const C: Record<string, Command> = {
   } },
   doctor: { usage: 'doctor', summary: 'Check the connection to the site: DNS, IPv4/IPv6 addresses, HTTPS and sign-in', run: async ctx => {
     const others = Object.keys(SITES).filter(id => id !== siteName(ctx.site));
-    const d = await diagnose(ctx.site, ctx.client.token ? () => ctx.client.call('/auth/me') : undefined, others);
+    const d = await diagnose(ctx.site, ctx.client.token ? () => ctx.client.call('/auth/me') : undefined, others, { preferred: preferredFamily });
     const alt = alternateSite(ctx.site);
     if (alt && !d.https.ok) {
       const a = (await diagnose(alt)).https;
@@ -556,7 +556,7 @@ export async function main(argv: string[]): Promise<number> {
     const ctx: Ctx = { site, client: new Client(site, resolveToken(site), alt ? { site: alt, token: resolveToken(alt), onSwitch: (to, why) => {
       ctx.site = to;
       console.error(`note: ${site} cannot be reached from here (${why}); used ${to}, the same service with the same data. To use it by default: sourcegraph config set site ${siteName(to)}`);
-    } } : undefined), json: jsonOutput, yes: !!o.yes };
+    } } : undefined, { preferred: preferredFamily }), json: jsonOutput, yes: !!o.yes };
     print(await cmd.run(ctx, parsed.positionals.slice(1), o));
     return 0;
   } catch (e: any) {

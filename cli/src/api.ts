@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { networkDetail, unsent } from './network.js';
+import { request, Response, TransportOptions } from './transport.js';
 
 // One HTTP API request; errors carry the server's code and message.
 export class ApiError extends Error {
@@ -18,7 +19,7 @@ export interface Request {
 export interface Alternate { site: string; token?: string; onSwitch?: (site: string, why: string) => void }
 
 export class Client {
-  constructor(public site: string, public token?: string, private alternate?: Alternate) {}
+  constructor(public site: string, public token?: string, private alternate?: Alternate, private transport: TransportOptions = {}) {}
 
   url(path: string, query?: Request['query']): string {
     const u = new URL(this.site + path);
@@ -57,7 +58,7 @@ export class Client {
     const timer = setTimeout(() => ctl.abort(), 60_000);
     let res: Response;
     try {
-      res = await fetch(this.url(path, req.query), { method: req.method || (req.body !== undefined ? 'POST' : 'GET'), headers, body: req.body === undefined ? undefined : JSON.stringify(req.body), signal: ctl.signal, redirect: 'manual' });
+      res = await request(this.url(path, req.query), { method: req.method || (req.body !== undefined ? 'POST' : 'GET'), headers, body: req.body === undefined ? undefined : JSON.stringify(req.body), signal: ctl.signal }, this.transport);
     } catch (e: any) {
       throw new ApiError(0, 'NETWORK_ERROR', `Cannot reach ${this.site}: ${ctl.signal.aborted ? 'no response within 60 s' : networkDetail(e)}`, null, !ctl.signal.aborted && unsent(e));
     } finally { clearTimeout(timer); }
