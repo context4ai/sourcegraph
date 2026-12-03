@@ -7,6 +7,24 @@ type ReadRequest struct {
 	StartLine int
 	EndLine   int
 }
+
+// PluginReadRequest is the HTTP read body. Without PluginMode and Plugins it is
+// exactly ReadRequest and the read takes the same path.
+type PluginReadRequest struct {
+	Revision  string
+	Path      string
+	StartLine int
+	EndLine   int
+	// PluginMode: "off" (default) or "auto" (plugins declared default_enabled).
+	PluginMode string
+	// Plugins, when present, runs exactly these plugins and wins over
+	// PluginMode; an empty list runs none.
+	Plugins *[]ReadPlugin
+}
+type ReadPlugin struct {
+	Name string
+	Args map[string]any
+}
 type ListRequest struct {
 	Revision string
 	Path     string

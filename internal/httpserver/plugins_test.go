@@ -71,3 +71,27 @@ func TestRefsRouteAcceptsItsFilters(t *testing.T) {
 		t.Fatalf("availability: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestReadRoutePluginFields(t *testing.T) {
+	store := &pluginRepoStore{public: true}
+	s, e := service.New(store, t.TempDir(), "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	h := Runtime(config.Defaults(), slog.New(slog.NewTextHandler(io.Discard, nil)), s, "")
+	for _, tc := range []struct{ body, code string }{
+		{`{"Path":"doc.md","StartLine":1,"EndLine":1,"PluginMode":"on"}`, "INVALID_PLUGINS"},
+		{`{"Path":"doc.md","StartLine":1,"EndLine":1,"Plugins":[{"Name":"Bad_Name"}]}`, "INVALID_PLUGINS"},
+		{`{"Path":"doc.md","StartLine":1,"EndLine":1,"Plugins":[{"Name":"a"},{"Name":"a"}]}`, "INVALID_PLUGINS"},
+		{`{"Path":"doc.md","StartLine":1,"EndLine":1,"Plugins":null}`, "INVALID_REQUEST"},
+		{`{"Path":"doc.md","StartLine":1,"EndLine":1,"Plugins":[{"Name":"a","Extra":1}]}`, "INVALID_REQUEST"},
+		{`{"Path":"doc.md","StartLine":1,"EndLine":1,"Attachments":[]}`, "INVALID_REQUEST"},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/sourcegraph/v1/repo/read?repo=org/repo", strings.NewReader(tc.body)))
+		if w.Code != 400 || !strings.Contains(w.Body.String(), `"Code":"`+tc.code+`"`) {
+			t.Fatalf("%s: %d %s", tc.body, w.Code, w.Body.String())
+		}
+	}
+}

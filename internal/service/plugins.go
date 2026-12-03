@@ -306,7 +306,11 @@ func (s *Service) enhance(ctx context.Context, name, sha, operation string, file
 			if runIssue != nil {
 				delivery.Issues = append(delivery.Issues, *runIssue)
 			} else {
+				before := len(delivery.Attachments)
 				delivery.acceptAttachments(result, selected[root])
+				for i := before; i < len(delivery.Attachments); i++ {
+					delivery.Attachments[i].Plugin = request.Name
+				}
 			}
 			results = append(results, scopedOutput{Root: root, Data: result})
 		}

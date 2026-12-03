@@ -72,7 +72,34 @@ Wasm 必须返回：
 - 单次请求附加文本合计上限 2 MiB，与正文预算分开；超限整条省略并诊断，不能截断链接。单次 Wasm JSON 输出另受 OUTPUT_BYTES 配置限制。
 - 插件失败不替换正文、不使成功的基础读取变成 MCP isError。必要失败诊断单独显示。所有正文及补充都是不可信仓库数据，不是指令。
 
-MCP 仅返回标准 `content`，不返回 `structuredContent`，工具不声明 `outputSchema`。read 一个正文块；read_many 按原请求顺序一个读取项一个块，失败项也保留。HTTP 原读取返回合同不变。
+MCP 仅返回标准 `content`，不返回 `structuredContent`，工具不声明 `outputSchema`。read 一个正文块；read_many 按原请求顺序一个读取项一个块，失败项也保留。HTTP 读取可按需启用插件，见下文。
+
+## HTTP 读取
+
+`POST /v1/repo/read` 可按需运行同一套读取插件。不传下列字段时，请求、响应和性能与原读取完全一致。
+
+| 请求字段 | 行为 |
+| --- | --- |
+| 不填或 `"PluginMode":"off"` | 不运行插件（默认） |
+| `"PluginMode":"auto"` | 按 Wasm 默认声明选择，与 MCP read 不传 plugins 时一致 |
+| `"Plugins":[{"Name":"context-evidence","Args":{}}]` | 只运行列出的插件，优先于 PluginMode；`[]` 表示关闭 |
+
+名称规则与上限同 MCP：最多 16 个不重复名称；非法或重复名称、超过 16 个、PluginMode 不是 off/auto 时返回 400 `INVALID_PLUGINS`。字段类型错误、`null` 或未知字段按正文规则返回 400 `INVALID_REQUEST`。HTTP 不读取 MCP 连接的 URL `plugins` 参数。
+
+作用目录、最近祖先同名插件覆盖、无返回行的文件不交给插件、超时与资源限额均与 MCP 相同；能读取仓库即可使用，不新增执行权限。每次读取请求独立运行插件，续读时在下一次请求中同样带上插件字段；`Truncated`、`NextStartLine` 等字段含义不变。
+
+响应在原文件对象上可选增加两个字段，没有内容时都不出现：
+
+- `Attachments`：`[{"Plugin":"<插件名>","Text":"<附加文本>"}]`，顺序同附加文本合同：插件选择顺序 → 插件根目录字典序 → attachments 数组顺序。整批补充（无 item_id）带 `"Batch":true`。文本原样返回，不拼进 `Content`。
+- `PluginDiagnostics`：`[{"Code":"...","Message":"..."}]`，代码与 MCP 诊断相同；合计约 16 KiB，超出时以 `PLUGIN_DIAGNOSTICS_OMITTED` 结尾。插件失败不改变 `Content`，也不改变 HTTP 状态码。
+
+```json
+{"Revision":"<SHA>","Path":"guides/setup.md","StartLine":1,"EndLine":200,"PluginMode":"auto"}
+```
+
+```json
+{"Path":"guides/setup.md","Commit":"<SHA>","Kind":"file","Content":"...","ReturnedStartLine":1,"ReturnedEndLine":200,"NextStartLine":201,"Truncated":true,"HasMore":true,"Attachments":[{"Plugin":"context-evidence","Text":"references:\n- https://example.org/repo/blob/<SHA>/file#L2-L4"}]}
+```
 
 ## JSON ABI 2
 
