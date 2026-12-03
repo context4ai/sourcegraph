@@ -15,6 +15,8 @@ type pluginReadFile struct {
 	ItemID string
 }
 type PluginAttachment struct {
+	// Plugin is the selected plugin name; host-assigned, never plugin output.
+	Plugin string `json:"-"`
 	ItemID string `json:"item_id,omitempty"`
 	Text   string `json:"text"`
 }

@@ -790,9 +790,9 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 			}
 		case Prefix + "/v1/repo/read":
 			if method("POST") {
-				var q contract.ReadRequest
+				var q contract.PluginReadRequest
 				if decode(&q) {
-					result, err = s.Read(r.Context(), repo, q)
+					result, err = s.ReadHTTP(r.Context(), repo, q)
 				}
 			}
 		case Prefix + "/v1/repo/list":
