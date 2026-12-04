@@ -495,7 +495,12 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 				q := r.URL.Query()
 				hours, _ := strconv.Atoi(q.Get("hours"))
 				limit, _ := strconv.Atoi(q.Get("limit"))
-				result = s.ServiceLogs(service.ServiceLogQuery{Hours: hours, Level: q.Get("level"), Limit: limit, Msg: q.Get("msg")})
+				switch q.Get("category") {
+				case "", "service", "access":
+					result = s.ServiceLogs(service.ServiceLogQuery{Hours: hours, Level: q.Get("level"), Limit: limit, Msg: q.Get("msg"), Access: q.Get("category") == "access", Contains: q.Get("contains")})
+				default:
+					err = contract.Fail("INVALID_QUERY_PARAMETERS", "category must be service or access.", 400)
+				}
 			}
 		case Prefix + "/api/admin/v1/statistics":
 			if method("GET") {
@@ -538,6 +543,25 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 		case Prefix + "/v1/tags":
 			if method("GET") {
 				result, err = s.Tags(r.Context())
+			}
+		case Prefix + "/v1/tag/list":
+			// /v1/tags as an object, for contracts that cannot carry a top-level array.
+			if method("GET") {
+				var tags []service.TagCount
+				if tags, err = s.Tags(r.Context()); err == nil {
+					if tags == nil {
+						tags = []service.TagCount{}
+					}
+					result = tagList{Items: tags}
+				}
+			}
+		case Prefix + "/v1/repo/catalog":
+			// /v1/repos as an object with the next page's cursor.
+			if method("GET") {
+				var rows []service.Summary
+				if rows, err = s.Catalog(r.Context(), r.URL.Query().Get("after")); err == nil {
+					result = catalogPage(r.Context(), rows, browserAuth)
+				}
 			}
 		case Prefix + "/v1/tags/rename":
 			if method("POST") {

@@ -29,6 +29,8 @@ var equivalenceCorpus = map[string]string{
 	"extra/中文.ts":      "marker 直播审核\n",
 	"extra/case.txt":   "fooBAR fooBar FOObar\nfoobar foo_bar foo-bar\naaaa ab ac abc abbc\n",
 	"extra/crlf.txt":   "marker\r\nlast marker",
+	// Case-insensitive whole words and literals split by s/k.
+	"extra/fold.txt": "fuzzy lower\nFUZZY upper\nFuzzy title\nMUST EAT\nmust-eat\nkelvin 5k\n",
 
 	"src/server.go": `package server
 
@@ -94,6 +96,10 @@ var equivalenceCases = []equivalenceCase{
 	{name: "lazy quantifier", p: Pattern{Text: `a+?b`}},
 	{name: "POSIX character class", p: Pattern{Text: `[[:alpha:]]+[[:digit:]]+`}},
 	{name: "hex character escape", p: Pattern{Text: `\x61bc`}},
+	{name: "ignore case whole word", p: Pattern{Text: "fuzzy", IgnoreCase: true}, grepE: true},
+	{name: "fixed ignore case whole word", p: Pattern{Text: "fuzzy", FixedStrings: true, IgnoreCase: true}, grepE: true},
+	{name: "inline ignore case whole word", p: Pattern{Text: "(?i)FUZZY"}},
+	{name: "ignore case across s", p: Pattern{Text: "must.?eat", IgnoreCase: true}},
 	{name: "inline scoped case disable", p: Pattern{Text: `(?i:foo)(?-i:BAR)`, IgnoreCase: true}},
 	{name: "nested case flags", p: Pattern{Text: `(?i:foo(?-i:Bar))`}},
 	{name: "line anchors and CRLF", p: Pattern{Text: `^marker\r?$`}},

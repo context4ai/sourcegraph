@@ -18,6 +18,11 @@ type ServiceLogQuery struct {
 	Level string // lowest level: "info", "warn" (default) or "error"
 	Limit int    // newest lines returned, 1 to 5000
 	Msg   string // optional: only lines whose message contains this text
+	// Access reads the access log (one line per request, level info) instead
+	// of the run log; the default level is then info.
+	Access bool
+	// Contains keeps only lines whose raw JSON contains this text (e.g. a request id).
+	Contains string
 }
 
 type logSummary struct {
@@ -45,6 +50,13 @@ func (s *Service) ServiceLogs(q ServiceLogQuery) map[string]any {
 	min, ok := logLevels[strings.ToUpper(q.Level)]
 	if !ok || strings.EqualFold(q.Level, "debug") {
 		min = logLevels["WARN"]
+		if q.Access {
+			min = logLevels["INFO"]
+		}
+	}
+	category := naslog.Service
+	if q.Access {
+		category = naslog.Access
 	}
 	now := s.now()
 	from := now.Add(-time.Duration(q.Hours) * time.Hour)
@@ -57,7 +69,7 @@ func (s *Service) ServiceLogs(q ServiceLogQuery) map[string]any {
 	var lines []entry
 	summary := map[string]*logSummary{}
 	scanned := 0
-	base := naslog.Dir(s.Root, naslog.Service)
+	base := naslog.Dir(s.Root, category)
 	dirs, _ := os.ReadDir(base)
 	for _, d := range dirs {
 		if !d.IsDir() {
@@ -65,6 +77,9 @@ func (s *Service) ServiceLogs(q ServiceLogQuery) map[string]any {
 		}
 		readLines(filepath.Join(base, d.Name()), days, func(raw []byte) {
 			scanned++
+			if q.Contains != "" && !strings.Contains(string(raw), q.Contains) {
+				return
+			}
 			var line map[string]any
 			if json.Unmarshal(raw, &line) != nil {
 				return
@@ -116,7 +131,7 @@ func (s *Service) ServiceLogs(q ServiceLogQuery) map[string]any {
 	})
 	return map[string]any{
 		"from": from.UTC().Format(time.RFC3339), "to": now.UTC().Format(time.RFC3339),
-		"level": strings.ToLower(levelName(min)), "scanned_lines": scanned,
+		"level": strings.ToLower(levelName(min)), "scanned_lines": scanned, "category": category,
 		"summary": sums, "lines": out, "truncated": truncated,
 	}
 }

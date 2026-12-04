@@ -27,6 +27,7 @@ func TestSiteAdminQueryErrorsAndLogs(t *testing.T) {
 		{map[string]any{"action": "query_errors", "after": "c1", "repo": "org/app", "limit": 20}, "GET /api/admin/settings/query-errors", url.Values{"after": {"c1"}, "repo": {"org/app"}, "limit": {"20"}}},
 		{map[string]any{"action": "logs"}, "GET /api/admin/v1/logs", url.Values{}},
 		{map[string]any{"action": "logs", "hours": 6, "level": "error", "limit": 100, "msg": "sync failed"}, "GET /api/admin/v1/logs", url.Values{"hours": {"6"}, "level": {"error"}, "limit": {"100"}, "msg": {"sync failed"}}},
+		{map[string]any{"action": "logs", "access": true, "contains": "L-1"}, "GET /api/admin/v1/logs", url.Values{"category": {"access"}, "contains": {"L-1"}}},
 	} {
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "site_admin", Arguments: tc.args})
 		if err != nil || res.IsError {

@@ -209,6 +209,28 @@ type catalogRow struct {
 	CanManage bool `json:"can_manage"`
 }
 
+// catalogPageSize is the number of repositories in one catalog page.
+const catalogPageSize = 100
+
+// repoCatalog is one page of GET /v1/repo/catalog: Items as in GET /v1/repos,
+// and NextAfter, the cursor of the next page ("" on the last page).
+type repoCatalog struct {
+	Items     any    `json:"items"`
+	NextAfter string `json:"next_after"`
+}
+
+type tagList struct {
+	Items []service.TagCount `json:"items"`
+}
+
+func catalogPage(ctx context.Context, rows []service.Summary, auth *sso.Handler) repoCatalog {
+	page := repoCatalog{Items: viewCatalog(ctx, rows, auth)}
+	if len(rows) == catalogPageSize {
+		page.NextAfter = rows[len(rows)-1].ID
+	}
+	return page
+}
+
 func viewCatalog(ctx context.Context, rows []service.Summary, auth *sso.Handler) any {
 	if auth == nil || (identity.UserID(ctx) == "" && !identity.IsAdmin(ctx)) {
 		return rows

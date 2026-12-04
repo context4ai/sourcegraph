@@ -25,7 +25,7 @@ var refsParameters = map[string]bool{"kind": true, "query": true, "author": true
 func publicRead(r *http.Request) bool {
 	if r.Method == "GET" {
 		switch r.URL.Path {
-		case Prefix + "/v1/repo/plugins", Prefix + "/v1/capabilities", Prefix + "/v1/code-sources", Prefix + "/v1/repos", Prefix + "/v1/tags", Prefix + "/v1/repo/availability", Prefix + "/v1/repo/refs", Prefix + "/v1/repo/commits", Prefix + "/api/admin/v1/repos", Prefix + "/api/admin/v1/repo", Prefix + "/api/admin/v1/statistics", Prefix + "/api/admin/v1/cluster", Prefix + "/api/admin/v1/instances":
+		case Prefix + "/v1/repo/plugins", Prefix + "/v1/capabilities", Prefix + "/v1/code-sources", Prefix + "/v1/repos", Prefix + "/v1/tags", Prefix + "/v1/repo/catalog", Prefix + "/v1/tag/list", Prefix + "/v1/repo/availability", Prefix + "/v1/repo/refs", Prefix + "/v1/repo/commits", Prefix + "/api/admin/v1/repos", Prefix + "/api/admin/v1/repo", Prefix + "/api/admin/v1/statistics", Prefix + "/api/admin/v1/cluster", Prefix + "/api/admin/v1/instances":
 			return true
 		}
 	}

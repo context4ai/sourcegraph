@@ -32,7 +32,8 @@ func TestCanonicalSearchPreservesPathsAndAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := native["Files"].([]any)
-	if len(out) != 2 || native["MatchCount"] != 2 {
+	// Counts stay float64 like the decoded engine answer (hybrid search reads them).
+	if len(out) != 2 || native["MatchCount"] != 2.0 || native["FileCount"] != 2.0 {
 		t.Fatalf("%+v", native)
 	}
 	f := out[0].(map[string]any)

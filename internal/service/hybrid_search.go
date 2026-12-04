@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -761,12 +762,25 @@ func mergeHybrid(baseOut any, delta unindexed.Result, p *hybridPlan, filesOnly b
 		}
 		files = append(files, m)
 	}
-	num := func(k string) float64 { n, _ := native[k].(float64); return n }
+	num := func(k string) float64 { return number(native[k]) }
 	fileCount := num("FileCount") + float64(delta.FileCount)
 	matchCount := num("MatchCount") + float64(delta.MatchCount)
 	native["Files"], native["FileCount"], native["MatchCount"] = files, fileCount, matchCount
 	partial, _ := meta["Partial"].(bool)
-	partial = partial || delta.Stats.StopReason != "complete" || matchCount >= 10000
+	reasons, _ := meta["PartialReasons"].([]string)
+	if delta.Stats.StopReason != "complete" && !slices.Contains(reasons, PartialScanStopped) {
+		reasons = append(reasons, PartialScanStopped)
+	}
+	if matchCount >= 10000 && !slices.Contains(reasons, PartialMatchLimit) {
+		reasons = append(reasons, PartialMatchLimit)
+	}
+	partial = partial || len(reasons) > 0
+	if len(reasons) > 0 {
+		meta["PartialReasons"] = reasons
+		if _, ok := meta["Hint"]; !ok || delta.Stats.StopReason != "complete" {
+			meta["Hint"] = hybridHint(reasons, delta.Stats.StopReason, native)
+		}
+	}
 	truncated, _ := meta["Truncated"].(bool)
 	truncated = truncated || fileCount > float64(len(files)) || (!filesOnly && matchCount > float64(shown))
 	state := "ok"
@@ -932,4 +946,13 @@ func (g *hybridGroup) do(ctx context.Context, key string, fn func() (any, error)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// hybridHint explains a partial hybrid answer; a stopped scan of the changed
+// files comes first because it is specific to hybrid search.
+func hybridHint(reasons []string, stop string, native map[string]any) string {
+	if slices.Contains(reasons, PartialScanStopped) {
+		return "The files changed since the indexed commit were scanned and the scan stopped early (" + stop + "); changed files after that point were not searched. Narrow paths or globs, or search again once this commit is indexed."
+	}
+	return partialHint(reasons, native)
 }

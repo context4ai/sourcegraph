@@ -79,6 +79,12 @@ func searchTextWithOptions(value any, options searchInput) string {
 	}
 	filesOnly := options.Output == "files" || meta["FilesOnly"] == true
 	b.add(fmt.Sprintf("Repository: %s\nCommit: %s\nStatus: %s\nPartial: %s\nTruncated: %s\n", jsonText(meta["Repository"]), jsonText(meta["Commit"]), jsonText(meta["Status"]), jsonText(meta["Partial"]), jsonText(meta["Truncated"])))
+	if reasons, ok := meta["PartialReasons"]; ok {
+		b.add("PartialReasons: " + jsonText(reasons) + "\n")
+		if hint, _ := meta["Hint"].(string); hint != "" {
+			b.add("Hint: " + hint + "\n")
+		}
+	}
 	if h, ok := meta["ServedHead"].(*contract.ServedHead); ok {
 		b.add(servedHeadText(h))
 	}

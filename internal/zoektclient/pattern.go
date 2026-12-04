@@ -5,7 +5,6 @@ import (
 	"regexp/syntax"
 	"slices"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/sourcegraph/zoekt/query"
@@ -62,6 +61,7 @@ func PatternQuery(p Pattern) (string, error) {
 			return "", fail("INVALID_PATTERN", "pattern must consume at least one character; zero-width-only or nullable searches are not supported.", 400, false)
 		}
 	}
+	serialized = keepRegexp(serialized)
 	mode := "yes"
 	q := "( case:" + mode + " content:" + quoteQ(serialized) + " ) " + skippedPlaceholder
 	// Validate before broadening; invalid user globs must not become valid.
@@ -88,18 +88,20 @@ func PatternQuery(p Pattern) (string, error) {
 	return q, nil
 }
 
-// lineRegexp removes every way to match a newline and rewrites inline (?i)
-// literals into explicit classes: the pinned engine turns a fold-case literal
-// into a case-sensitive substring of its upper-case runes.
+// lineRegexp removes every way to match a newline. Fold-case literals stay
+// literals: the engine looks them up in its trigram index case-insensitively
+// and verifies each line with Go's (?i), which is rg's -i. Spelling them as
+// classes ([Mm][Uu][Ssſ]…) cut a literal at every s and k (whose fold orbit
+// also holds ſ U+017F and the Kelvin sign U+212A) and, below three runes,
+// dropped it from the lookup: "must.?eat" scanned every file containing "eat".
+// Known difference: the index lookup compares same-length case variants, so
+// a line that spells s as ſ or k as the Kelvin sign is not found by indexed
+// search (scanning without an index still finds it).
 func lineRegexp(re *syntax.Regexp) (*syntax.Regexp, error) {
 	switch re.Op {
 	case syntax.OpLiteral:
 		if slices.Contains(re.Rune, '\n') {
 			return nil, errMultiline
-		}
-		if re.Flags&syntax.FoldCase != 0 {
-			re.Flags &^= syntax.FoldCase
-			return foldLiteral(re), nil
 		}
 	case syntax.OpCharClass:
 		re.Rune = withoutNewline(re.Rune)
@@ -120,32 +122,23 @@ func lineRegexp(re *syntax.Regexp) (*syntax.Regexp, error) {
 	return re, nil
 }
 
-func foldLiteral(re *syntax.Regexp) *syntax.Regexp {
-	parts := make([]*syntax.Regexp, 0, len(re.Rune))
-	for _, r := range re.Rune {
-		orbit := []rune{r}
-		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
-			orbit = append(orbit, f)
-		}
-		if len(orbit) == 1 {
-			parts = append(parts, &syntax.Regexp{Op: syntax.OpLiteral, Flags: re.Flags, Rune: orbit})
-			continue
-		}
-		slices.Sort(orbit)
-		class := []rune{}
-		for _, f := range orbit {
-			if n := len(class); n > 0 && class[n-1]+1 == f {
-				class[n-1] = f
-			} else {
-				class = append(class, f, f)
-			}
-		}
-		parts = append(parts, &syntax.Regexp{Op: syntax.OpCharClass, Rune: class})
+// engineFlags are the flags the pinned engine parses content regexps with.
+const engineFlags = syntax.ClassNL | syntax.PerlX | syntax.UnicodeGroups
+
+// keepRegexp stops the engine from turning a whole-pattern fold-case literal
+// into a substring: it would drop the fold and match only the upper-case
+// spelling ("-i fuzzy" found FUZZY, not fuzzy). An empty group keeps it a
+// regexp with the same matches and the same index lookup.
+func keepRegexp(serialized string) string {
+	re, err := syntax.Parse(serialized, engineFlags)
+	if err != nil {
+		return serialized
 	}
-	if len(parts) == 1 {
-		return parts[0]
+	re = query.OptimizeRegexp(re, engineFlags)
+	if re.Op == syntax.OpLiteral && re.Flags&syntax.FoldCase != 0 {
+		return serialized + "(?:)"
 	}
-	return &syntax.Regexp{Op: syntax.OpConcat, Sub: parts}
+	return serialized
 }
 
 func withoutNewline(ranges []rune) []rune {
