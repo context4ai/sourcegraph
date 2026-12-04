@@ -56,3 +56,30 @@ func TestServiceLogsFiltersAndSummarizes(t *testing.T) {
 		t.Fatalf("72 h window: %v", l)
 	}
 }
+
+func TestServiceLogsReadsTheAccessLogByRequestID(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	dir := filepath.Join(naslog.Dir(root, naslog.Access), "a")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lines := `{"time":"` + now.Add(-time.Minute).Format(time.RFC3339Nano) + `","level":"INFO","msg":"request","route":"/v1/","request_id":"R-1","status":200}` + "\n" +
+		`{"time":"` + now.Format(time.RFC3339Nano) + `","level":"INFO","msg":"request","route":"/api/","request_id":"R-2"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, naslog.Day(now)), []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{Root: root}
+	// The run log has none of these lines; the access log defaults to level info.
+	if l := s.ServiceLogs(ServiceLogQuery{Hours: 1, Level: "info"})["lines"].([]map[string]any); len(l) != 0 {
+		t.Fatalf("run log: %v", l)
+	}
+	got := s.ServiceLogs(ServiceLogQuery{Hours: 1, Access: true, Contains: `"request_id":"R-1"`})
+	l := got["lines"].([]map[string]any)
+	if got["category"] != naslog.Access || len(l) != 1 || l[0]["request_id"] != "R-1" {
+		t.Fatalf("access by request id: %v", got)
+	}
+	if l := s.ServiceLogs(ServiceLogQuery{Hours: 1, Access: true})["lines"].([]map[string]any); len(l) != 2 {
+		t.Fatalf("all access lines: %v", l)
+	}
+}

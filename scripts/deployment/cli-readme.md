@@ -38,7 +38,7 @@ A token acts as its owner: it reads what you can read, manages repositories you 
 | MCP | `mcp` prints a client configuration |
 | Connection | `doctor` checks DNS, each IPv4/IPv6 address, HTTPS and the sign-in, and says what to do |
 
-`sourcegraph admin logs [--hours N] [--level warn|error|info] [--msg TEXT] [--limit N]` shows service logs of all instances (default: warnings and errors, last 24 hours).
+`sourcegraph admin logs [--hours N] [--level warn|error|info] [--msg TEXT] [--contains TEXT] [--limit N] [--access]` shows service logs of all instances (default: warnings and errors, last 24 hours); `--access` reads the request log instead (one line per request with route, method, status and duration), and `--contains` keeps lines containing a text such as a request id.
 
 `sourcegraph read <repo> <path>` prints lines 1–200 by default; `--start N` alone reads 200 lines from line N, and `--start/--end` reads a range of up to 2000 lines per call. `--all` reads the whole file page by page at the commit of the first page, with continuous line numbers. It stops after 20000 lines and still exits 0: the command that continues is printed on stderr, and `--json` output keeps `HasMore: true` and `NextStartLine`.
 

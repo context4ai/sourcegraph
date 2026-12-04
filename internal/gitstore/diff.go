@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/context4ai/sourcegraph/internal/contract"
 )
@@ -154,41 +153,39 @@ func (s *Store) PatchChanges(ctx context.Context, repo, base, head string, selec
 	if err != nil {
 		return nil, remaining, err
 	}
+	// One numstat and one patch process serve the whole page: on network
+	// storage each git diff re-reads both root trees, and per-file processes
+	// made a 100-file page take tens of seconds.
+	paths := make([]string, 0, len(selected))
+	for _, c := range selected {
+		paths = append(paths, c.Path)
+	}
+	binary, err := s.binaryPaths(ctx, p, base, head, paths)
+	if err != nil {
+		return nil, remaining, err
+	}
+	text := []string{}
+	for _, path := range paths {
+		if !binary[path] {
+			text = append(text, path)
+		}
+	}
+	patches, err := s.pagePatches(ctx, p, base, head, text, remaining)
+	if err != nil {
+		return nil, remaining, err
+	}
 	out := make([]Change, 0, len(selected))
 	for _, c := range selected {
 		c.Patch = ""
-		c.Binary = false
+		c.Binary = binary[c.Path]
 		c.PatchTruncated = false
 		c.OldMode, c.NewMode = "", "" // patch diffs keep their original fields
-		// Neither operation can execute repository-provided diff drivers or fetch.
-		stat, e := s.run(ctx, p, 16384, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", base, head, "--", c.Path)
-		if e != nil {
-			return nil, remaining, e
-		}
-		c.Binary = bytes.HasPrefix(stat, []byte("-\t-\t"))
 		if !c.Binary && remaining > 0 {
-			limit := 64 << 10
-			if remaining < limit {
-				limit = remaining
-			}
-			patch, truncated, e := s.runPrefix(ctx, p, limit, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--submodule=short", "--unified=3", base, head, "--", c.Path)
-			if e != nil {
-				return nil, remaining, e
-			}
-			if truncated {
-				// A patch over its share returns its first whole lines; only
-				// what is returned is taken from the page budget.
-				c.PatchTruncated = true
-				if i := bytes.LastIndexByte(patch, '\n'); i >= 0 {
-					patch = patch[:i+1]
-				} else {
-					patch = nil
-				}
-			}
-			if !utf8.Valid(patch) {
-				c.Binary, c.PatchTruncated = true, false
+			patch, truncated, ok := cutPatch(patches[c.Path], remaining)
+			if !ok {
+				c.Binary = true
 			} else {
-				c.Patch = string(patch)
+				c.Patch, c.PatchTruncated = string(patch), truncated
 				remaining -= len(patch)
 			}
 		} else if !c.Binary {

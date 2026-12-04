@@ -15,7 +15,7 @@ import (
 func retrievalRoute(r *http.Request) bool {
 	if r.Method == "GET" {
 		switch r.URL.Path {
-		case Prefix + "/v1/repo/plugins", Prefix + "/v1/capabilities", Prefix + "/v1/code-sources", Prefix + "/v1/repos", Prefix + "/v1/tags", Prefix + "/v1/repo/availability", Prefix + "/v1/repo/refs", Prefix + "/v1/repo/commits":
+		case Prefix + "/v1/repo/plugins", Prefix + "/v1/capabilities", Prefix + "/v1/code-sources", Prefix + "/v1/repos", Prefix + "/v1/tags", Prefix + "/v1/repo/catalog", Prefix + "/v1/tag/list", Prefix + "/v1/repo/availability", Prefix + "/v1/repo/refs", Prefix + "/v1/repo/commits":
 			return true
 		}
 	}

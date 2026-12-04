@@ -77,8 +77,18 @@ func TestMongoStoreLoadsAllSections(t *testing.T) {
 		t.Fatal(err)
 	}
 	records, err := store.Load(ctx)
-	if err != nil || len(records) != 5 {
-		t.Fatalf("loaded %d sections: %v", len(records), err)
+	sections := []string{RepositoryDefaultsName, AccessName, CodeSourceName, AppearanceName, GitHubProxyName, StorageName, ReaderPrepareName}
+	if err != nil || len(records) != len(sections) {
+		t.Fatalf("loaded %d sections, want %d: %v", len(records), len(sections), err)
+	}
+	loaded := map[string]bool{}
+	for _, r := range records {
+		loaded[r.Name] = true
+	}
+	for _, name := range sections {
+		if !loaded[name] {
+			t.Fatalf("section %s not loaded: %v", name, loaded)
+		}
 	}
 	raw, _ := json.Marshal(map[string]any{"enabled": true, "env": exampleProxyEnv})
 	if _, err := s.Update(ctx, GitHubProxyName, s.Snapshot().GitHubProxy.Revision, raw, "admin"); err != nil {

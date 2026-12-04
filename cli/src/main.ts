@@ -69,6 +69,13 @@ function unindexedNote(r: any) {
   if (m.MissingObjects > 0) console.error(`note: ${m.MissingObjects} file(s) could not be read (objects missing locally) and were not searched`);
   if (m.UncoveredGroups?.length) console.error(`note: not searched (contents not local at this commit): ${m.UncoveredGroups.join(', ')}`);
 }
+// partialNote tells a human reader why an indexed search is incomplete and
+// what to do, so a short or empty answer is not read as "not in the code".
+function partialNote(r: any) {
+  const m = r?.Meta;
+  if (!m?.Partial || m.Unindexed || jsonOutput) return;
+  console.error(`note: partial result${m.PartialReasons?.length ? ' (' + m.PartialReasons.join(', ') + ')' : ''}${m.Hint ? ': ' + m.Hint : ''}`);
+}
 // hybridNote tells a human reader that a commit without its own index was
 // answered exactly from a nearby index plus the files changed since.
 function hybridNote(r: any) {
@@ -372,6 +379,7 @@ const C: Record<string, Command> = {
     servedNote(r);
     unindexedNote(r);
     hybridNote(r);
+    partialNote(r);
     if (jsonOutput) return r;
     const files = r.Result?.Files || [];
     if (o.l) return files.map((f: any) => f.FileName).join('\n') || '(no matches)';
@@ -482,7 +490,10 @@ const C: Record<string, Command> = {
   admin credentials [get] | admin credentials set <kind> [--token T|--stdin] | admin credentials clear <kind>
   admin query-errors [ID] [--repo R] [--limit N] [--after CURSOR] | admin clear-jobs [--success] [--failed]
   admin cluster | admin instances | admin statistics [--window MIN]
-  admin logs [--hours N] [--level warn|error|info] [--msg TEXT] [--limit N]   service logs of all instances (default: warnings and errors, last 24 hours)`, summary: 'Site administration (administrators)', options: { query: { type: 'string' }, token: { type: 'string' }, stdin: { type: 'boolean' }, after: { type: 'string' }, success: { type: 'boolean' }, failed: { type: 'boolean' }, window: { type: 'string' }, repo: { type: 'string' }, limit: { type: 'string' }, hours: { type: 'string' }, level: { type: 'string' }, msg: { type: 'string' } }, run: async (ctx, a, o) => {
+  admin logs [--hours N] [--level warn|error|info] [--msg TEXT] [--contains TEXT] [--limit N] [--access]
+                service logs of all instances (default: warnings and errors, last 24 hours);
+                --access: the request log (one line per request: route, method, status, duration);
+                --contains: lines containing TEXT, e.g. a request id`, summary: 'Site administration (administrators)', options: { query: { type: 'string' }, token: { type: 'string' }, stdin: { type: 'boolean' }, after: { type: 'string' }, success: { type: 'boolean' }, failed: { type: 'boolean' }, window: { type: 'string' }, repo: { type: 'string' }, limit: { type: 'string' }, hours: { type: 'string' }, level: { type: 'string' }, msg: { type: 'string' }, contains: { type: 'string' }, access: { type: 'boolean' } }, run: async (ctx, a, o) => {
     const [sub, ...rest] = a;
     switch (sub) {
       case 'settings': return siteSettings(ctx, rest);
@@ -501,9 +512,9 @@ const C: Record<string, Command> = {
       case 'instances': return ctx.client.call('/api/admin/v1/instances');
       case 'statistics': return ctx.client.call('/api/admin/v1/statistics', { query: { window: o.window } });
       case 'logs': {
-        const r = await ctx.client.call('/api/admin/v1/logs', { query: { hours: o.hours, level: o.level, msg: o.msg, limit: o.limit } });
+        const r = await ctx.client.call('/api/admin/v1/logs', { query: { hours: o.hours, level: o.level, msg: o.msg, limit: o.limit, contains: o.contains, category: o.access ? 'access' : undefined } });
         if (jsonOutput) return r;
-        const head = `${r.from} .. ${r.to} · ${r.level} and above · ${r.scanned_lines} lines scanned`;
+        const head = `${r.category === 'access' ? 'request log · ' : ''}${r.from} .. ${r.to} · ${r.level} and above · ${r.scanned_lines} lines scanned`;
         const sum = table((r.summary || []).map((x: any) => ({ count: x.count, level: x.level, msg: x.msg, code: x.code || '', last: x.last })), ['count', 'level', 'msg', 'code', 'last']);
         const lines = (r.lines || []).map((l: any) => { const { time, level, msg, instance, ...rest } = l; return `${time} ${level} ${instance} ${msg} ${JSON.stringify(rest)}`; }).join('\n');
         return [head, '', sum, '', lines, r.truncated ? '\n(newest lines only; raise --limit or narrow with --msg)' : ''].join('\n');

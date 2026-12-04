@@ -170,7 +170,8 @@ func (f *patternFilter) apply(ctx context.Context, raw json.RawMessage) (json.Ra
 	}
 	// Preserve candidate counters when the engine omitted results: downstream
 	// must still disclose truncation even when all displayed candidates fail.
-	if result.FileCount <= len(result.Files) && result.MatchCount <= candidateLines {
+	// A MatchCount at the engine's budget says the engine stopped early; keep it.
+	if result.FileCount <= len(result.Files) && result.MatchCount <= candidateLines && result.MatchCount < engineMatchBudget {
 		result.FileCount = len(files)
 		result.MatchCount = keptLines
 	}

@@ -99,7 +99,9 @@ func canonicalSearchFiles(native map[string]any, targets []zoektclient.Target, s
 	}
 	native["Files"] = result
 	if mergedAny {
-		native["FileCount"] = len(result)
+		// JSON numbers decode as float64; keep that type so later merges
+		// (hybrid search) read these counts instead of 0.
+		native["FileCount"] = float64(len(result))
 		hasLines := false
 		for _, f := range merged {
 			if _, ok := f["LineMatches"]; ok {
@@ -108,7 +110,7 @@ func canonicalSearchFiles(native map[string]any, targets []zoektclient.Target, s
 			}
 		}
 		if hasLines {
-			native["MatchCount"] = matches
+			native["MatchCount"] = float64(matches)
 		} else {
 			delete(native, "MatchCount")
 		}
@@ -217,4 +219,18 @@ func linkObjects(m *gitstore.LinkSnapshot) (map[string]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// number reads a count from a decoded engine result, whether it came from
+// JSON (float64) or was set in Go (int).
+func number(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	}
+	return 0
 }

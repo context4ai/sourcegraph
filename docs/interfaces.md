@@ -72,18 +72,19 @@ Repository routes take `?repo=owner/repository`.
 | `GET /sourcegraph/healthz`, `GET /sourcegraph/readyz` | Liveness and readiness |
 | `GET /sourcegraph/v1/capabilities` | Supported operations |
 | `GET /sourcegraph/v1/repos` | Repository catalog; signed-in callers also get each repository's `managers` |
+| `GET /sourcegraph/v1/repo/catalog`, `GET /sourcegraph/v1/tag/list` | The repository catalog (`{items, next_after}`, 100 per page, `after` for the next page) and the tag counts (`{items}`) as objects, for clients that cannot take a top-level array |
 | `GET /sourcegraph/v1/code-sources` | Configured code sources in display order: `id/name/host/username/anonymous/editable/locked` |
 | `GET /sourcegraph/v1/repo/availability` | Indexed commits and readiness; `/v1/repo/commits` is an alias |
 | `GET /sourcegraph/v1/repo/plugins` | Read plugins available for a revision |
 | `POST /sourcegraph/v1/repo/resolve` | Resolve a branch, tag or SHA to a fixed commit; see [Branches, tags and resolve](#branches-tags-and-resolve) |
 | `GET /sourcegraph/v1/repo/refs` | List and search branches and tags (`kind/query/author/title/since/until/sort/first/after`) |
-| `POST /sourcegraph/v1/repo/read` | Read a line range |
+| `POST /sourcegraph/v1/repo/read` | Read a line range; optional `PluginMode`/`Plugins` run read plugins (see [read plugins](ref/repository-plugins.md)) |
 | `POST /sourcegraph/v1/repo/list` | List a directory |
-| `POST /sourcegraph/v1/repo/diff` | Changed paths between two commits; `NamesOnly` returns metadata only (see [remote reads](#remote-reads)) |
+| `POST /sourcegraph/v1/repo/diff` | Changed paths between two commits with patches (64 KiB per file, 256 KiB per page; one page runs two Git processes); `NamesOnly` returns metadata only (see [remote reads](#remote-reads)) |
 | `POST /sourcegraph/v1/repo/blob`, `POST /sourcegraph/v1/repo/blobs` | Raw file bytes, one or a batch (see [remote reads](#remote-reads)) |
 | `POST /sourcegraph/v1/repo/scope-availability` | Whether a commit and paths can be read here |
 | `POST /sourcegraph/v1/repo/directories` | Every directory below a path, recursively |
-| `POST /sourcegraph/api/search` | Search, with the same options as the CLI |
+| `POST /sourcegraph/api/search` | Search, with the same options as the CLI. A partial answer carries `Meta.PartialReasons` (`deadline`, `match_limit`, `engine_error`, `filter_candidates`, `files_skipped`, `scan_stopped`) and `Meta.Hint` |
 | `POST /sourcegraph/api/admin/v1/repo/prepare` | Queue indexing or synchronization |
 
 Repository registration, maintenance, statistics and site settings live under `/sourcegraph/api/admin/` and are used by the website's administration pages. Use the Connect page for current request examples.

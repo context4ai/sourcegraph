@@ -23,6 +23,40 @@ import (
 )
 
 const MaxResponseBytes = 2 << 20
+
+// EngineWallTime bounds one engine search. With 1 s a broad regular
+// expression over a monorepo checked a fraction of its candidates and gave a
+// different partial result each run. 2 s leaves room for further candidate
+// pages within searchDeadline, and bounds how long a search holds an engine
+// slot and the service's read lock (writers queue behind it). All attempts and
+// filter pages of one request share searchDeadline.
+const EngineWallTime = 2 * time.Second
+
+const searchDeadline = 5 * time.Second
+
+// engineMatchBudget is the engine's internal match budget (shard and total):
+// a MatchCount at or above it means the engine stopped before searching every
+// candidate.
+const engineMatchBudget = 10000
+
+// maxFilterPages bounds how many candidate pages a post-filter (Unicode word
+// boundary, byte globs) checks for one request.
+const maxFilterPages = 5
+
+// wallTime is the engine budget left for one attempt within ctx.
+func wallTime(ctx context.Context) time.Duration {
+	wall := EngineWallTime
+	if deadline, ok := ctx.Deadline(); ok {
+		if left := time.Until(deadline) - 200*time.Millisecond; left < wall {
+			wall = left
+		}
+	}
+	if wall < 100*time.Millisecond {
+		wall = 100 * time.Millisecond
+	}
+	return wall
+}
+
 const MaxQueryBytes = 8192
 
 // Generated queries spell out Unicode classes and glob filters, so they may
@@ -59,9 +93,9 @@ func New(endpoint string) (*Client, error) {
 		return nil, errors.New("engine endpoint must use a loopback IP and explicit port")
 	}
 	transport := &http.Transport{Proxy: nil, MaxIdleConns: 8, MaxIdleConnsPerHost: 8, IdleConnTimeout: 30 * time.Second,
-		DialContext: (&net.Dialer{Timeout: time.Second}).DialContext, ResponseHeaderTimeout: 3 * time.Second}
+		DialContext: (&net.Dialer{Timeout: time.Second}).DialContext, ResponseHeaderTimeout: searchDeadline}
 	return &Client{endpoint: strings.TrimSuffix(endpoint, "/") + "/api/search", http: &http.Client{
-		Transport: transport, Timeout: 5 * time.Second,
+		Transport: transport, Timeout: searchDeadline,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("engine redirects are disabled") },
 	}}, nil
 }
@@ -130,7 +164,7 @@ func (c *Client) SearchManyWithOptions(ctx context.Context, targets []Target, qu
 	}
 	// Only oversized responses are retried. All attempts retain the same pinned
 	// targets and share a deadline, so fallback cannot turn into unbounded work.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, searchDeadline)
 	defer cancel()
 	budgets := []displayBudget{{100, 1000, 2, false}, {20, 100, 0, false}, {100, 1000, 0, true}}
 	if options.FilesOnly {
@@ -149,11 +183,15 @@ func (c *Client) SearchManyWithOptions(ctx context.Context, targets []Target, qu
 			return nil, err
 		}
 		if filter.active() {
+			raw := result
 			result, err = filter.apply(ctx, result)
 			if errors.As(err, &ce) && ce.Code == "ENGINE_RESPONSE_TOO_LARGE" {
 				continue
 			}
 			if err != nil {
+				return nil, err
+			}
+			if result, err = c.filterMore(ctx, identities, ids, query, budget, options.ExcludePaths, filter, raw, result); err != nil {
 				return nil, err
 			}
 		}
@@ -234,7 +272,7 @@ func (c *Client) searchAttempt(ctx context.Context, identities map[uint32]Target
 
 func (c *Client) searchRaw(ctx context.Context, ids []uint32, query string, budget displayBudget, exclude []string) ([]byte, error) {
 	if c.local != nil {
-		data, err := c.local.searchExcluding(ctx, ids, query, exclude, &zoekt.SearchOptions{MaxWallTime: time.Second, MaxDocDisplayCount: budget.files, ShardMaxMatchCount: 10000, TotalMaxMatchCount: 10000, MaxMatchDisplayCount: budget.matches, NumContextLines: budget.contextLines})
+		data, err := c.local.searchExcluding(ctx, ids, query, exclude, &zoekt.SearchOptions{MaxWallTime: wallTime(ctx), MaxDocDisplayCount: budget.files, ShardMaxMatchCount: engineMatchBudget, TotalMaxMatchCount: engineMatchBudget, MaxMatchDisplayCount: budget.matches, NumContextLines: budget.contextLines})
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -261,8 +299,8 @@ func (c *Client) searchRaw(ctx context.Context, ids []uint32, query string, budg
 		RepoIDs []uint32
 		Opts    map[string]any
 	}{query, ids, map[string]any{
-		"MaxWallTime": int64(time.Second), "MaxDocDisplayCount": budget.files,
-		"ShardMaxMatchCount": 10000, "TotalMaxMatchCount": 10000,
+		"MaxWallTime": int64(wallTime(ctx)), "MaxDocDisplayCount": budget.files,
+		"ShardMaxMatchCount": engineMatchBudget, "TotalMaxMatchCount": engineMatchBudget,
 		"MaxMatchDisplayCount": budget.matches, "NumContextLines": budget.contextLines,
 	}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))

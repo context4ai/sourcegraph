@@ -101,3 +101,31 @@ func TestGlobValidation(t *testing.T) {
 		}
 	}
 }
+
+// Case-insensitive literals stay literals for the engine, so its trigram
+// index narrows the candidates (before, "must.?eat" kept only "EAT" and
+// "-i fuzzy" became a case-sensitive substring "FUZZY").
+func TestIgnoreCaseKeepsIndexedLiterals(t *testing.T) {
+	for _, c := range []struct {
+		p    Pattern
+		want string
+	}{
+		{Pattern{Text: "must.?eat", IgnoreCase: true}, "(?i:MUST)"},
+		{Pattern{Text: "location.?auth|locationPermission", IgnoreCase: true}, "(?i:LOCATION)"},
+		{Pattern{Text: "locationPermission", FixedStrings: true, IgnoreCase: true}, "(?i:LOCATIONPERMISSION)"},
+		{Pattern{Text: "fuzzy", IgnoreCase: true}, "(?i:FUZZY)"},
+	} {
+		wire, err := PatternQuery(c.p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := query.Parse(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := q.String()
+		if !strings.Contains(got, c.want) || strings.Contains(got, "[Ss") || strings.Contains(got, "content_substr:\"FUZZY\"") {
+			t.Fatalf("%+v: engine query %s, want literal %s", c.p, got, c.want)
+		}
+	}
+}

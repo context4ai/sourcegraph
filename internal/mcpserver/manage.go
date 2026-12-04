@@ -150,6 +150,8 @@ type siteAdminInput struct {
 	Hours        int    `json:"hours,omitempty" jsonschema:"logs: window in hours (1-336, default 24)."`
 	Level        string `json:"level,omitempty" jsonschema:"logs: lowest level: warn (default), error or info."`
 	Msg          string `json:"msg,omitempty" jsonschema:"logs: only lines whose message contains this text."`
+	Contains     string `json:"contains,omitempty" jsonschema:"logs: only lines containing this text anywhere, e.g. a request id."`
+	Access       bool   `json:"access,omitempty" jsonschema:"logs: read the request log (one line per request: route, method, status, duration) instead of the service log."`
 	ClearSuccess bool   `json:"success,omitempty" jsonschema:"clear_jobs: remove finished successful jobs."`
 	ClearFailed  bool   `json:"failed,omitempty" jsonschema:"clear_jobs: remove finished failed jobs."`
 	Window       int    `json:"window,omitempty" jsonschema:"statistics: minutes (15-44640)."`
@@ -362,6 +364,12 @@ func registerManagement(server *mcp.Server, api API) {
 			}
 			if in.Msg != "" {
 				q.Set("msg", in.Msg)
+			}
+			if in.Contains != "" {
+				q.Set("contains", in.Contains)
+			}
+			if in.Access {
+				q.Set("category", "access")
 			}
 			return c.do("GET", "/api/admin/v1/logs", q, nil, nil)
 		}

@@ -72,7 +72,7 @@ func TestCanonicalFilesOnlyCounts(t *testing.T) {
 	if err := canonicalSearchFiles(result, []zoektclient.Target{target}, []selectedScope{{version: control.Version{Links: m}}}); err != nil {
 		t.Fatal(err)
 	}
-	if result["FileCount"] != 1 {
+	if result["FileCount"] != 1.0 { // float64, like decoded engine counts
 		t.Fatal(result)
 	}
 	if _, exists := result["MatchCount"]; exists {

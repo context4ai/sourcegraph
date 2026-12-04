@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 
@@ -339,12 +340,13 @@ func (s *Service) runIndexedSearch(ctx context.Context, name string, r control.R
 			// Preserve engine identity until canonicalization.
 		}
 	}
-	num := func(k string) float64 { n, _ := native[k].(float64); return n }
-	partial := num("Crashes") > 0 || num("FilesSkipped") > 0 || num("ShardsSkipped") > 0 || num("MatchCount") >= 10000
+	num := func(k string) float64 { return number(native[k]) }
 	displayed := 0
 	if files, ok := native["Files"].([]any); ok {
 		displayed = len(files)
 	}
+	reasons := partialReasons(native)
+	partial := len(reasons) > 0
 	responseTruncated, _ := native["ResponseTruncated"].(bool)
 	filesOnly, _ := native["ResponseFilesOnly"].(bool)
 	delete(native, "ResponseTruncated")
@@ -365,6 +367,10 @@ func (s *Service) runIndexedSearch(ctx context.Context, name string, r control.R
 		}
 	}
 	meta := map[string]any{"Protocol": "zoekt-single-repo-v1", "Status": state, "Partial": partial, "Truncated": truncated, "Commit": v.Commit, "Repository": name, "Coverage": map[string]any{"Profile": "text-no-ctags", "IndexedDocuments": docs, "CompleteRepository": false, "IndexMode": r.EffectiveIndexMode(), "Paths": coverage, "Groups": groups}}
+	if partial {
+		meta["PartialReasons"] = reasons
+		meta["Hint"] = partialHint(reasons, native)
+	}
 	for k, value := range linkCoverage(scopes) {
 		meta["Coverage"].(map[string]any)[k] = value
 	}
@@ -374,6 +380,10 @@ func (s *Service) runIndexedSearch(ctx context.Context, name string, r control.R
 	if e := canonicalSearchFiles(native, targets, scopes); e != nil {
 		return nil, e
 	}
+	// Never report fewer files than the answer holds.
+	if files, ok := native["Files"].([]any); ok && number(native["FileCount"]) < float64(len(files)) {
+		native["FileCount"] = float64(len(files))
+	}
 	if filesOnly {
 		meta["FilesOnly"] = true
 	}
@@ -382,4 +392,61 @@ func (s *Service) runIndexedSearch(ctx context.Context, name string, r control.R
 		meta["FilesOnly"] = filesOnly
 	}
 	return map[string]any{"Result": native, "Meta": meta}, nil
+}
+
+// Partial reasons of an indexed search (Meta.PartialReasons).
+const (
+	PartialDeadline         = "deadline"          // the engine's time limit stopped it before every candidate file or shard was checked
+	PartialMatchLimit       = "match_limit"       // the internal match budget (10000) was reached
+	PartialEngineError      = "engine_error"      // an index shard failed
+	PartialFilterCandidates = "filter_candidates" // word-boundary or glob verification left engine candidates unchecked
+	PartialSkipped          = "files_skipped"     // the engine skipped files for another limit
+	PartialScanStopped      = "scan_stopped"      // hybrid search: the scan of files changed since the index stopped early
+)
+
+// partialReasons says why an engine answer is incomplete; none means complete
+// within the engine's limits (not that the whole repository was covered).
+func partialReasons(native map[string]any) []string {
+	num := func(k string) float64 { return number(native[k]) }
+	var out []string
+	if num("Crashes") > 0 {
+		out = append(out, PartialEngineError)
+	}
+	// The engine counts a shard it never started because the time ran out
+	// as ShardsSkipped: a deadline, not the match budget.
+	if num("FilesSkippedDueToCancellation") > 0 || num("ShardsSkipped") > 0 {
+		out = append(out, PartialDeadline)
+	}
+	if num("MatchCount") >= 10000 {
+		out = append(out, PartialMatchLimit)
+	}
+	if more, _ := native["MoreCandidates"].(bool); more {
+		out = append(out, PartialFilterCandidates)
+	}
+	if len(out) == 0 && num("FilesSkipped") > 0 {
+		out = append(out, PartialSkipped)
+	}
+	return out
+}
+
+// partialHint tells the caller what to do with an incomplete answer.
+func partialHint(reasons []string, native map[string]any) string {
+	num := func(k string) float64 { return number(native[k]) }
+	for _, r := range reasons {
+		switch r {
+		case PartialDeadline:
+			unchecked := fmt.Sprintf("%d candidate files", int(num("FilesSkippedDueToCancellation")))
+			if num("FilesSkippedDueToCancellation") == 0 {
+				unchecked = fmt.Sprintf("%d index shards", int(num("ShardsSkipped")))
+			}
+			return "The search reached its time limit with " + unchecked + " unchecked, so results can differ between runs and missing files are not absent. Narrow it: add paths or -g globs, use a fixed string (-F) or a more specific term."
+		case PartialFilterCandidates:
+			return fmt.Sprintf("Word-boundary or glob verification checked %d candidate files and more remain unchecked; missing files are not absent. Narrow it with paths or -g globs, or search the terms separately.", int(num("CandidatesChecked")))
+		case PartialMatchLimit:
+			return "Too many matches (internal budget 10000); results are incomplete. Use a more specific pattern or narrow paths."
+		case PartialEngineError:
+			return "An index shard failed during the search; retry, and report it if it repeats."
+		}
+	}
+	return "The engine skipped some files; results are incomplete. Narrow paths or the pattern."
 }

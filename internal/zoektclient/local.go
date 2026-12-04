@@ -332,15 +332,34 @@ func (l *Local) searchExcluding(ctx context.Context, ids []uint32, q string, exc
 	}
 	aggregate := &zoekt.SearchResult{RepoURLs: map[string]string{}, LineFragments: map[string]string{}}
 	matches := 0
+	total, searched := 0, 0
+	for _, v := range held {
+		total += len(v.searchers)
+	}
+	// Shards left unsearched because the time ran out count as ShardsSkipped,
+	// like the engine's own count, so the answer reports a deadline.
+search:
 	for _, v := range held {
 		for _, s := range v.searchers {
-			if ctx.Err() != nil || (opts.TotalMaxMatchCount > 0 && matches >= opts.TotalMaxMatchCount) {
-				break
+			if err := ctx.Err(); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return nil, err // the caller gave up: no partial answer
+				}
+				aggregate.Stats.ShardsSkipped += total - searched
+				break search
 			}
+			if opts.TotalMaxMatchCount > 0 && matches >= opts.TotalMaxMatchCount {
+				break search // the match budget is spent; MatchCount says so
+			}
+			searched++
 			r, err := s.Search(ctx, parsed, opts)
 			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return nil, err
+				}
 				if errors.Is(err, context.DeadlineExceeded) {
-					break
+					aggregate.Stats.ShardsSkipped += total - searched + 1
+					break search
 				}
 				return nil, fail("ENGINE_UNAVAILABLE", "Search engine request failed.", 503, true)
 			}
@@ -354,6 +373,11 @@ func (l *Local) searchExcluding(ctx context.Context, ids []uint32, q string, exc
 			}
 			matches += r.Stats.MatchCount
 		}
+	}
+	// The engine notes a cancellation inside a shard only in its stats; a
+	// caller that gave up gets the cancellation, not a partial answer.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil, ctx.Err()
 	}
 	aggregate.Files = index.SortAndTruncateFiles(aggregate.Files, opts)
 	if aggregate.Files == nil {
