@@ -233,7 +233,8 @@ func runtime(c config.Config, log *slog.Logger, s *service.Service, token string
 				clearFinishedJobs(w, r, s)
 				return
 			}
-			if r.URL.Path == sitesettings.AdminPath+"/storage" {
+			// The data directory has its own path: "storage" is the capacity settings section.
+			if r.URL.Path == sitesettings.AdminPath+"/storage-directory" {
 				if r.URL.RawQuery != "" {
 					writeError(w, "", 400, "INVALID_QUERY_PARAMETERS", "No query parameters allowed.")
 					return
